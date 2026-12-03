@@ -97,6 +97,7 @@ void setupWebServer() {
     webServer.on("/api/coinslot/unarm", HTTP_ANY, handleApiCoinslotUnarm);
     webServer.on("/api/coinslot/status", HTTP_GET, handleApiCoinslotStatus);
     webServer.on("/api/coinslot/ack", HTTP_ANY, handleApiCoinslotAck);
+    webServer.on("/api/coinslot/bank", HTTP_ANY, handleApiCoinslotAck);
 
     // Player accounts (QR cards): phone calls are signed; the admin list and changes sit behind the admin login
     webServer.on("/api/account/scan", HTTP_ANY, handleApiAccountScan);
@@ -134,6 +135,12 @@ void setupWebServer() {
             return;
         }
 
+        bool state = webServer.arg("state") == "1" || webServer.arg("state") == "true";
+        if (state && !isPaymentQueueRestored()) {
+            webServer.send(503, "application/json",
+                           "{\"status\":\"error\",\"message\":\"Payment storage is unavailable.\"}");
+            return;
+        }
         bool hasInvert = webServer.hasArg("invert");
         if (hasInvert) {
             prefs.begin(NVS_NAMESPACE, false);
@@ -142,7 +149,6 @@ void setupWebServer() {
             prefs.end();
         }
         if (webServer.hasArg("state")) {
-            bool state = (webServer.arg("state") == "1" || webServer.arg("state") == "true");
             relayManualTest(state);
             webServer.send(200, "application/json",
                            "{\"status\":\"ok\",\"relay_pin\":" + String(relayPin) + ",\"state\":" +
@@ -157,6 +163,11 @@ void setupWebServer() {
     webServer.on("/api/diagnostics", HTTP_GET, handleApiDiagnostics);
     webServer.on("/api/payments/clear", HTTP_POST, []() {
         if (!checkAdminAuth()) return;
+        if (!isPaymentQueueRestored()) {
+            webServer.send(503, "application/json",
+                           "{\"status\":\"error\",\"message\":\"Payment storage is unavailable.\"}");
+            return;
+        }
         if (isCoinSlotBusy("")) {
             webServer.send(
                 409, "application/json",

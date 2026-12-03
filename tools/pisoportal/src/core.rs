@@ -5,8 +5,9 @@ use crate::boxlink::{parse_event, BoxLink};
 use crate::config::Config;
 use crate::ledger;
 use crate::nds::Nds;
-use crate::pricing::{minutes_for, rates, Plan, Pricing};
+use crate::pricing::{format_tier_list, minutes_for, minutes_for_table, rates, Plan, Pricing};
 use crate::roll::{self, MintError};
+use crate::settlement::{self, Credit, Payment};
 use crate::util::{jget, jget_u64, json_esc, now_secs, random_hex};
 use crate::voucher::Mine;
 use std::collections::HashMap;
@@ -78,6 +79,9 @@ pub enum View {
         voucher: Option<(String, u64)>,
     },
     Empty,
+    PendingVoucher {
+        sid: String,
+    },
     Error(String),
     Busy(u64),
     Cooldown(u64),
@@ -161,6 +165,7 @@ impl View {
                 }
             ),
             View::Empty => "{\"t\":\"state\",\"s\":\"empty\"}".to_string(),
+            View::PendingVoucher { .. } => "{\"t\":\"state\",\"s\":\"error\",\"e\":\"ACK_PENDING\"}".to_string(),
             View::Error(e) => format!("{{\"t\":\"state\",\"s\":\"error\",\"e\":\"{}\"}}", json_esc(e)),
             View::Busy(r) => format!("{{\"t\":\"state\",\"s\":\"busy\",\"retry\":{}}}", r),
             View::Cooldown(r) => format!("{{\"t\":\"state\",\"s\":\"cooldown\",\"retry\":{}}}", r),
@@ -176,6 +181,53 @@ enum WState {
     Starting,
     Armed,
     Closing,
+}
+
+struct OpenPayment<'a> {
+    mac: &'a str,
+    plan: Plan,
+    wid: &'a str,
+    forfeit: bool,
+    voucher: bool,
+    /// The effective table includes HyperSpeed's pro-rata price. Old records have no quote.
+    table: Option<Vec<(u32, u32)>>,
+}
+
+impl<'a> OpenPayment<'a> {
+    fn parse(text: &'a str) -> Option<Self> {
+        let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+        let mut fields = lines.next()?.split_whitespace();
+        let mac = fields.next()?;
+        let plan = Plan::parse(fields.next()?)?;
+        let wid = fields.next()?;
+        let forfeit = fields.next() == Some("1");
+        let voucher = fields.next() == Some("1");
+        let mut table = None;
+        if let Some(line) = lines.next() {
+            let tiers = line.strip_prefix("pricing-v1 ")?;
+            // Recover the same numeric tiers accepted by the settings file, including manually configured tiers.
+            table = Some(
+                tiers
+                    .split_whitespace()
+                    .map(|tier| {
+                        let (pesos, minutes) = tier.split_once(':')?;
+                        Some((pesos.parse().ok()?, minutes.parse().ok()?))
+                    })
+                    .collect::<Option<_>>()?,
+            );
+        }
+        if fields.next().is_some() || lines.next().is_some() {
+            return None;
+        }
+        Some(Self { mac, plan, wid, forfeit, voucher, table })
+    }
+
+    fn minutes_due(&self, current: &Pricing, total: u32, credited: u32) -> u32 {
+        match &self.table {
+            Some(table) => minutes_for_table(table, total).saturating_sub(minutes_for_table(table, credited)),
+            None => minutes_for(current, self.plan, total.saturating_sub(credited)),
+        }
+    }
 }
 
 struct Window {
@@ -258,7 +310,7 @@ const GRANT_RETRIES: u32 = 15;
 impl Core {
     pub fn new(cfg: Config) -> Arc<Core> {
         let box_ = BoxLink::new(&cfg.gw_box, &cfg.gw_key).remember_in(&format!("{}/box_signed", cfg.data_dir));
-        let nds = Nds { ndsctl: cfg.ndsctl.clone() };
+        let nds = Nds::new(cfg.ndsctl.clone());
         let vchoice =
             AtomicBool::new(crate::config::parse_switch(&crate::config::override_get(&cfg.data_dir, "VOUCHER_CHOICE"), cfg.voucher_choice));
         let pricing = RwLock::new(Arc::new(Pricing::load(&cfg)));
@@ -486,22 +538,84 @@ impl Core {
         }
     }
 
+    /// Whether any customer currently has an open coin window.
+    pub fn has_open_window(&self) -> bool {
+        self.st.lock().unwrap().window.is_some()
+    }
+
+    fn session_rates(&self, mac: &str, s: &roll::Session, now: u64) -> (u32, u32) {
+        if s.plan == Plan::Hyper {
+            let mut st = self.st.lock().unwrap();
+            match st.fair.get_mut(mac) {
+                Some(f) if f.throttled => {
+                    if now.saturating_sub(f.since) < self.cfg.fair_throttle_min * 60 {
+                        (self.cfg.fair_down, self.cfg.fair_up)
+                    } else {
+                        f.throttled = false;
+                        f.since = now;
+                        (s.down, s.up)
+                    }
+                }
+                _ => (s.down, s.up),
+            }
+        } else {
+            (s.down, s.up)
+        }
+    }
+
+    fn reset_fair_offset(&self, mac: &str) {
+        let mut st = self.st.lock().unwrap();
+        if let Some(f) = st.fair.get_mut(mac) {
+            f.offset_kb = 0;
+        }
+    }
+
+    /// Grant openNDS access using fair-use speeds if the client is currently throttled, and reset the session byte offset when
+    /// openNDS resets its session counters on re-auth.
+    fn grant_session(&self, mac: &str, s: &roll::Session, now: u64) -> bool {
+        let (down, up) = self.session_rates(mac, s, now);
+        let ok = self.nds.grant(mac, s.minutes, down, up, s.qdown, s.qup);
+        if ok {
+            self.reset_fair_offset(mac);
+        }
+        ok
+    }
+
     /// A device that is not online but has paid time on the roll (after a power cut or a router restart openNDS forgot
     /// its sessions) is put back online. Returns true when it is online afterwards.
+    /// If the device's session on the roll has expired (and is not paused), cuts off OpenNDS immediately rather than waiting
+    /// for OpenNDS's checkinterval sweep.
     pub fn reconnect(&self, mac: &str) -> bool {
         // a clock that was just set right must move the stale sessions first, or a paid one looks expired (RT-01)
         self.check_clock();
         let now = now_secs();
-        let _g = self.files.lock().unwrap();
-        // (a paused device is left as it is, slowed or off: only its own Resume puts it back at full speed)
-        let Some(s) = roll::session_active(&self.cfg.roll_path(), now, mac) else { return false };
-        let cur = self.nds.state(mac);
-        if cur == "Authenticated" {
-            return true;
+        let (s, expired) = {
+            let _g = self.files.lock().unwrap();
+            // (a paused device is left as it is, slowed or off: only its own Resume puts it back at full speed)
+            match roll::session_active(&self.cfg.roll_path(), now, mac) {
+                Some(s) => (Some(s), false),
+                None => (None, roll::is_expired(&self.cfg.roll_path(), now, mac)),
+            }
+        };
+        let Some(s) = s else {
+            if expired && self.nds.deauth_if_authenticated(mac) {
+                log!("expired session {} deauthenticated", mac);
+            }
+            return false;
+        };
+        let (down, up) = self.session_rates(mac, &s, now);
+        match self.nds.ensure_granted(mac, s.minutes, down, up, s.qdown, s.qup) {
+            crate::nds::EnsureResult::AlreadyOnline => true,
+            crate::nds::EnsureResult::Granted => {
+                self.reset_fair_offset(mac);
+                log!("reconnect {} {} min granted", mac, s.minutes);
+                true
+            }
+            crate::nds::EnsureResult::Refused => {
+                log!("reconnect {} {} min REFUSED by openNDS", mac, s.minutes);
+                false
+            }
         }
-        let ok = self.nds.grant(mac, s.minutes, s.down, s.up, s.qdown, s.qup);
-        log!("reconnect {} {} min {}", mac, s.minutes, if ok { "granted" } else { "REFUSED by openNDS" });
-        ok
     }
 
     /// Called every tick for a device openNDS lists as not let on. When it has paid time on the roll (openNDS was restarted by an
@@ -509,7 +623,7 @@ impl Core {
     /// with a page that says "online" and a phone with no internet until the page happens to be opened again. A device that is in
     /// the middle of paying, or paused, is left alone.
     pub fn heal(&self, mac: &str) {
-        if self.st.lock().unwrap().window.as_ref().is_some_and(|w| w.mac == mac) {
+        if self.window_open_for(mac) {
             return;
         }
         if self.reconnect(mac) {
@@ -531,6 +645,9 @@ impl Core {
         let rules = roll::PauseRules { max: self.cfg.pause_max, min_left: self.cfg.pause_min_left, min_pesos: self.cfg.pause_min_pesos };
         let r = {
             let _g = self.files.lock().unwrap();
+            if settlement::pending(&self.cfg) {
+                return Err(("io", 0));
+            }
             roll::pause(&self.cfg.roll_path(), now, mac, rules)
         };
         match r {
@@ -577,6 +694,9 @@ impl Core {
         let now = now_secs();
         let s = {
             let _g = self.files.lock().unwrap();
+            if settlement::pending(&self.cfg) {
+                return Err(("io", 0));
+            }
             if !roll::peek_state(&self.cfg.roll_path(), now, mac).is_some_and(|p| p.paused) {
                 return Err(("none", 0));
             }
@@ -585,7 +705,7 @@ impl Core {
         let Some(s) = s else { return Err(("none", 0)) };
         let mut online = false;
         for attempt in 0..3 {
-            if self.nds.grant(mac, s.minutes, s.down, s.up, s.qdown, s.qup) {
+            if self.grant_session(mac, &s, now) {
                 online = true;
                 break;
             }
@@ -610,6 +730,7 @@ impl Core {
     // ---- voucher codes -----------------------------------------------------------------------------------------------------------
     /// Spend a voucher code for this device: Ok(minutes added) or Err(why, seconds to wait).
     pub fn redeem(&self, mac: &str, code: &str) -> Result<u32, (&'static str, u64)> {
+        self.check_clock();
         let now = now_secs();
         {
             let mut st = self.st.lock().unwrap();
@@ -626,6 +747,9 @@ impl Core {
         let dir = self.cfg.data_dir.clone();
         let result = (|| {
             let _g = self.files.lock().unwrap();
+            if settlement::pending(&self.cfg) {
+                return Err(("io", 0));
+            }
             let (batch, hash) = crate::voucher::lookup(&dir, now, code).map_err(|e| match e {
                 crate::voucher::RedeemError::Bad => ("bad", 0),
                 crate::voucher::RedeemError::Used => ("used", 0),
@@ -640,6 +764,7 @@ impl Core {
             if !crate::voucher::mark_used(&dir, &hash, now, mac) {
                 return Err(("io", 0));
             }
+            let was_paused = roll::peek_state(&self.cfg.roll_path(), now, mac).is_some_and(|p| p.paused);
             match roll::mint(&self.cfg.roll_path(), now, mac, &wid, plan, batch.pesos, batch.minutes, up, down, false) {
                 Ok(mode) => {
                     // A voucher bought with coins was income when its coins were counted (kind "vbuy"): spending it is time use, no
@@ -661,19 +786,19 @@ impl Core {
                     return Err(("io", 0));
                 }
             }
-            Ok((batch.minutes, plan))
+            let s = roll::session(&self.cfg.roll_path(), now, mac);
+            Ok((batch.minutes, plan, s, was_paused))
         })();
         match result {
-            Ok((minutes, plan)) => {
-                let s = {
-                    let _g = self.files.lock().unwrap();
-                    roll::session(&self.cfg.roll_path(), now_secs(), mac)
-                };
+            Ok((minutes, plan, s, was_paused)) => {
                 if let Some(s) = s {
-                    let ok = self.nds.grant(mac, s.minutes, s.down, s.up, s.qdown, s.qup);
+                    let ok = self.grant_session(mac, &s, now);
                     log!("voucher {} +{} min on {}: {}", mac, minutes, plan.as_str(), if ok { "granted" } else { "REFUSED by openNDS" });
                 }
                 let mut st = self.st.lock().unwrap();
+                if was_paused {
+                    st.last_resume.insert(mac.to_string(), now);
+                }
                 st.redeem_fails.remove(mac);
                 st.results.remove(mac);
                 self.bump(&mut st);
@@ -726,6 +851,7 @@ impl Core {
     /// Open a coin window for a device. Returns what the device should see now. `voucher`: the customer chose "Get a voucher code"
     /// (honoured only while the owner leaves that choice on): the coins buy a code, nothing is connected.
     pub fn start(self: &Arc<Self>, mac: &str, plan: Plan, forfeit: bool, voucher: bool) -> View {
+        self.check_clock();
         let voucher = voucher && self.voucher_choice();
         let cd = self.cooldown_left(mac);
         if cd > 0 {
@@ -738,17 +864,29 @@ impl Core {
                 return View::Mismatch { plan: p, left };
             }
         }
+        {
+            let g = self.st.lock().unwrap();
+            let _ = self
+                .cv
+                .wait_timeout_while(g, Duration::from_millis(1500), |s| {
+                    s.window.as_ref().is_some_and(|w| w.mac == mac && w.early.is_some())
+                })
+                .unwrap();
+        }
         if self.st.lock().unwrap().window.as_ref().is_some_and(|w| w.mac != mac) {
             return View::Busy(self.cfg.busy_retry);
         }
         // Coins of an earlier window that are recorded but not yet acknowledged on the box must be settled first.
         self.recover();
-        if self.unacked() > 0 {
+        if settlement::pending(&self.cfg) || self.unacked() > 0 {
             return View::Error("ACK_PENDING".into());
         }
         let mut st = self.st.lock().unwrap();
         if let Some(w) = &st.window {
-            return if w.mac == mac { self.window_view(w) } else { View::Busy(self.cfg.busy_retry) };
+            if w.mac == mac {
+                return if w.early.is_some() { View::Error("ACK_PENDING".into()) } else { self.window_view(w) };
+            }
+            return View::Busy(self.cfg.busy_retry);
         }
         st.results.remove(mac);
         let sid = random_hex(32);
@@ -913,6 +1051,13 @@ impl Core {
         }) else {
             return;
         };
+        // Persist the quote and the customer-to-window mapping before the acceptor can take a coin.
+        let payment = OpenPayment { mac: &mac, plan, wid: &wid, forfeit, voucher, table: Some(pricing.table(plan)) };
+        if let Err(e) = self.note_open(sid, &payment) {
+            log!("window {} recovery record could not be saved: {}", &sid[..8], e);
+            self.finish_window(sid, View::Error("ROLL_WRITE".into()), None);
+            return;
+        }
         let cfg = &self.cfg;
         let evx = self.evx(&wid);
         let t_arm = Instant::now();
@@ -921,11 +1066,22 @@ impl Core {
             Ok(b) if BoxLink::is_success(&b) => b,
             Ok(b) => {
                 let e = jget(&b, "error");
+                if e.is_empty() {
+                    let _ = self.box_.call(sid, "release", "");
+                } else {
+                    let _ = fs::remove_file(self.open_file(sid));
+                }
                 log!("window {} could not arm: {}", &sid[..8], if e.is_empty() { "NO_ANSWER" } else { &e });
                 self.finish_window(sid, View::Error(if e.is_empty() { "NO_ANSWER".into() } else { e }), None);
                 return;
             }
             Err(e) => {
+                // A missing challenge means no arm was sent. An invalid or lost answer can follow a successful arm.
+                if e == "NO_NONCE" {
+                    let _ = fs::remove_file(self.open_file(sid));
+                } else {
+                    let _ = self.box_.call(sid, "release", "");
+                }
                 log!("window {} could not arm: {}", &sid[..8], e);
                 self.finish_window(sid, View::Error("NO_ANSWER".into()), None);
                 return;
@@ -955,9 +1111,6 @@ impl Core {
             }
         });
         log!("timing {} armed events={} in {} ms", &sid[..8], events, t_arm.elapsed().as_millis());
-        // AO-11: the record goes to flash now, while the box is armed, not when the first coin is seen. A kill or power cut between
-        // the box counting a coin and the router noticing it used to leave that coin on the box with nothing to recover it.
-        self.note_open(sid, &mac, plan, &wid, forfeit, voucher);
         let mut last = first;
         let mut noted = false;
         let poll = Duration::from_millis(if events { cfg.poll_ms } else { 250 });
@@ -987,7 +1140,6 @@ impl Core {
             }
             if pulses > 0 && !noted {
                 noted = true;
-                self.note_open(sid, &mac, plan, &wid, forfeit, voucher);
                 log!("timing {} first coin pulses={} at={} ms", &sid[..8], pulses, t_arm.elapsed().as_millis());
             }
             if pulses > last {
@@ -1041,11 +1193,6 @@ impl Core {
                     }
                 }
             }
-            // a coin counted only now must still survive a restart
-            if !noted && self.cur(sid).is_some_and(|c| c.0 > 0) {
-                noted = true;
-                self.note_open(sid, &mac, plan, &wid, forfeit, voucher);
-            }
             if ended || idle {
                 drained = true;
                 break;
@@ -1062,9 +1209,6 @@ impl Core {
             if !drained {
                 // The box's link was lost: it may have counted coins the router never saw. The window is kept for recovery, which
                 // credits whatever the box holds once it answers (it used to be closed as empty, and those coins were never credited).
-                if !noted {
-                    self.note_open(sid, &mac, plan, &wid, forfeit, voucher);
-                }
                 log!("window {} closed with no coins seen and no answer from the box: left for recovery", &sid[..8]);
                 self.finish_window(sid, View::Empty, None);
                 return;
@@ -1072,6 +1216,11 @@ impl Core {
             log!("window {} closed with no coins", &sid[..8]);
             let _ = fs::remove_file(self.open_file(sid)); // nothing to recover: the box held no coin for it
             self.finish_window(sid, View::Empty, Some(false));
+            return;
+        }
+        if voucher && !drained {
+            // A voucher is issued once. Wait for the final count so it also includes coins still in flight.
+            self.finish_window(sid, View::PendingVoucher { sid: sid.into() }, Some(true));
             return;
         }
         let view = if voucher {
@@ -1130,19 +1279,14 @@ impl Core {
         format!("{}/{}", self.cfg.open_dir(), sid)
     }
 
-    /// A window leaves a record on flash from the moment the box is armed, kept until the box is acknowledged (or the window ends with
-    /// no coin at all): if the router restarts mid-window, recovery credits what the box holds. Nothing is granted yet. Written once.
-    fn note_open(&self, sid: &str, mac: &str, plan: Plan, wid: &str, forfeit: bool, voucher: bool) {
-        if std::path::Path::new(&self.open_file(sid)).exists() {
-            return;
+    /// Save the recovery record before arming. Keep the first line readable by older router versions.
+    fn note_open(&self, sid: &str, payment: &OpenPayment<'_>) -> std::io::Result<()> {
+        let mut text =
+            format!("{} {} {} {} {}\n", payment.mac, payment.plan.as_str(), payment.wid, payment.forfeit as u8, payment.voucher as u8);
+        if let Some(table) = &payment.table {
+            text.push_str(&format!("pricing-v1 {}\n", format_tier_list(table)));
         }
-        let _ = fs::create_dir_all(self.cfg.open_dir());
-        // (records of earlier releases have four fields: no voucher). Flushed to flash: a power cut right after a coin must not lose it.
-        if let Err(e) =
-            write_synced(&self.open_file(sid), &format!("{} {} {} {} {}\n", mac, plan.as_str(), wid, forfeit as u8, voucher as u8))
-        {
-            log!("window {} could not be noted on flash: {}", &sid[..8], e);
-        }
+        crate::util::write_atomic(&self.open_file(sid), text.as_bytes())
     }
 
     fn ack(&self, sid: &str) -> bool {
@@ -1154,25 +1298,23 @@ impl Core {
     /// `ack_now` is false when the box never said it is idle: an acknowledgement erases every coin it holds for the window, also
     /// the ones the router has not seen yet, so it is left to recovery (which waits for "idle" and credits what came late).
     fn settle(&self, sid: &str, mac: &str, plan: Plan, wid: &str, forfeit: bool, pulses: u32, pr: &Pricing, ack_now: bool) -> View {
+        self.check_clock();
         let minutes = minutes_for(pr, plan, pulses);
         let now = now_secs();
         let t0 = Instant::now();
-        if let Err(e) = self.record(sid, mac, plan, wid, forfeit, pulses, minutes, now) {
-            return e;
+        let (s, was_paused) = match self.record_and_session(sid, mac, plan, wid, forfeit, pulses, minutes, now) {
+            Ok(res) => res,
+            Err(e) => return e,
+        };
+        if was_paused {
+            let mut st = self.st.lock().unwrap();
+            st.last_resume.insert(mac.to_string(), now);
         }
         let t_rec = t0.elapsed().as_millis();
         // the customer is let on first, the box is acknowledged after: the window is on the roll already, so the order is safe
-        let s = {
-            let _g = self.files.lock().unwrap();
-            roll::session(&self.cfg.roll_path(), now_secs(), mac)
-        };
-        let Some(s) = s else {
-            self.ack_and_clear(sid);
-            return View::Error("NO_SESSION".into());
-        };
         let mut online = false;
         for attempt in 0..3 {
-            if self.nds.grant(mac, s.minutes, s.down, s.up, s.qdown, s.qup) {
+            if self.grant_session(mac, &s, now) {
                 online = true;
                 break;
             }
@@ -1206,11 +1348,12 @@ impl Core {
     /// would), acknowledge the box. The device is NOT connected and no time is granted.
     #[allow(clippy::too_many_arguments)]
     fn settle_voucher(&self, sid: &str, mac: &str, plan: Plan, wid: &str, pulses: u32, pr: &Pricing, ack_now: bool) -> View {
+        self.check_clock();
         let minutes = minutes_for(pr, plan, pulses);
         let now = now_secs();
         let v = match self.record_voucher(sid, mac, plan, wid, pulses, minutes, now) {
             Ok(v) => v,
-            Err(e) => return e,
+            Err(_) => return View::PendingVoucher { sid: sid.into() },
         };
         let result = View::Final { plan, pulses, minutes, left: 0, online: false, voucher: Some(v) };
         self.publish_early(sid, result.clone());
@@ -1233,52 +1376,90 @@ impl Core {
         now: u64,
     ) -> Result<(String, u64), View> {
         let _g = self.files.lock().unwrap();
-        match crate::voucher::issue(&self.cfg.data_dir, now, mac, wid, plan.as_str(), minutes, pulses) {
-            Ok(v) => {
-                if v.created {
-                    if let Err(e) = ledger::append(&self.cfg.revenue_path(), now, plan.as_str(), pulses, minutes, "vbuy") {
-                        log!("could not write the revenue ledger: {}", e);
-                    }
-                }
-                if let Err(e) = write_synced(&format!("{}.rec", self.open_file(sid)), "recorded\n") {
-                    log!("window {} made its voucher, but its marker could not be written: {}", &sid[..8], e);
-                }
-                Ok((v.code, v.batch.expires))
-            }
-            Err(e) => {
-                log!("window {} not recorded: the voucher could not be made ({})", &sid[..8], e);
-                Err(View::Error("ROLL_WRITE".into()))
-            }
+        if settlement::pending(&self.cfg) {
+            return Err(View::Error("ACK_PENDING".into()));
         }
+        let (batch, hash, existing) = crate::voucher::plan_issue(&self.cfg.data_dir, now, mac, wid, plan.as_str(), minutes, pulses)
+            .map_err(|e| self.settlement_error(sid, e))?;
+        let mut payment = Payment::new(sid, now, pulses, minutes, pulses, Credit::Voucher { batch, hash, existing });
+        self.commit_payment(&mut payment)?.ok_or_else(|| View::Error("ROLL_WRITE".into()))
+    }
+
+    fn settlement_error(&self, sid: &str, e: impl std::fmt::Display) -> View {
+        log!("window {} could not complete payment settlement: {}", sid, e);
+        View::Error("ROLL_WRITE".into())
+    }
+
+    // Called with the files lock. The journal must exist before the first entitlement or ledger write.
+    fn commit_payment(&self, payment: &mut Payment) -> Result<Option<(String, u64)>, View> {
+        payment.save(&self.cfg).map_err(|e| self.settlement_error(&payment.sid, e))?;
+        payment.finish(&self.cfg).map_err(|e| self.settlement_error(&payment.sid, e))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_locked(
+        &self,
+        sid: &str,
+        mac: &str,
+        plan: Plan,
+        wid: &str,
+        forfeit: bool,
+        pulses: u32,
+        minutes: u32,
+        now: u64,
+        credited: u32,
+    ) -> Result<(), View> {
+        if settlement::pending(&self.cfg) {
+            return Err(View::Error("ACK_PENDING".into()));
+        }
+        let (down, up) = rates(&self.pricing(), plan);
+        let entries = roll::load_for_write(&self.cfg.roll_path()).map_err(|e| self.settlement_error(sid, e))?;
+        let (mode, entry) = match roll::plan_mint(&entries, now, mac, wid, plan, pulses, minutes, up, down, forfeit) {
+            Ok(credit) => credit,
+            Err(MintError::Mismatch { plan, left }) => return Err(View::Mismatch { plan, left }),
+            Err(MintError::Io) => return Err(View::Error("ROLL_WRITE".into())),
+        };
+        let mut payment = Payment::new(sid, now, pulses, minutes, credited + pulses, Credit::Access(mode, entry));
+        self.commit_payment(&mut payment)?;
+        Ok(())
+    }
+
+    /// Record a closed window on the roll and open/resume the session atomically under one `files` lock and timestamp.
+    #[allow(clippy::too_many_arguments)]
+    fn record_and_session(
+        &self,
+        sid: &str,
+        mac: &str,
+        plan: Plan,
+        wid: &str,
+        forfeit: bool,
+        pulses: u32,
+        minutes: u32,
+        now: u64,
+    ) -> Result<(roll::Session, bool), View> {
+        let _g = self.files.lock().unwrap();
+        let was_paused = roll::peek_state(&self.cfg.roll_path(), now, mac).is_some_and(|p| p.paused);
+        self.record_locked(sid, mac, plan, wid, forfeit, pulses, minutes, now, 0)?;
+        let s = roll::session(&self.cfg.roll_path(), now, mac).ok_or_else(|| View::Error("NO_SESSION".into()))?;
+        Ok((s, was_paused))
     }
 
     /// Record a closed window on the roll and the ledger (once: the same window id never credits twice).
     #[allow(clippy::too_many_arguments)]
-    fn record(&self, sid: &str, mac: &str, plan: Plan, wid: &str, forfeit: bool, pulses: u32, minutes: u32, now: u64) -> Result<(), View> {
-        let (down, up) = rates(&self.pricing(), plan);
+    fn record(
+        &self,
+        sid: &str,
+        mac: &str,
+        plan: Plan,
+        wid: &str,
+        forfeit: bool,
+        pulses: u32,
+        minutes: u32,
+        now: u64,
+        credited: u32,
+    ) -> Result<(), View> {
         let _g = self.files.lock().unwrap();
-        match roll::mint(&self.cfg.roll_path(), now, mac, wid, plan, pulses, minutes, up, down, forfeit) {
-            Ok(mode) => {
-                if mode != roll::Mode::Dup {
-                    if let Err(e) = ledger::append(&self.cfg.revenue_path(), now, plan.as_str(), pulses, minutes, mode.as_str()) {
-                        log!("could not write the revenue ledger: {}", e);
-                    }
-                }
-                // the pesos credited, so recovery can tell coins the box counted after the router stopped looking
-                if let Err(e) = write_synced(&format!("{}.rec", self.open_file(sid)), &format!("recorded {}\n", pulses)) {
-                    log!("window {} recorded, but its marker could not be written: {}", &sid[..8], e);
-                }
-                Ok(())
-            }
-            Err(MintError::Mismatch { plan: p, left }) => {
-                log!("window {} not recorded: {} still has time on {}", &sid[..8], mac, p.as_str());
-                Err(View::Mismatch { plan: p, left })
-            }
-            Err(MintError::Io) => {
-                log!("window {} not recorded: the roll could not be written", &sid[..8]);
-                Err(View::Error("ROLL_WRITE".into()))
-            }
-        }
+        self.record_locked(sid, mac, plan, wid, forfeit, pulses, minutes, now, credited)
     }
 
     fn ack_and_clear(&self, sid: &str) -> bool {
@@ -1328,24 +1509,58 @@ impl Core {
     /// holds are credited once (a recorded window is only acknowledged), then acknowledged.
     pub fn recover(&self) {
         let _one = self.recovering.lock().unwrap();
+        // Replay on local storage even if the coin box is still offline. The journal's append position must survive
+        // any clock correction or monthly rotation until its revenue row is finished.
+        let completed = {
+            let _g = self.files.lock().unwrap();
+            match Payment::load(&self.cfg) {
+                Ok(Some(mut payment)) => match payment.finish(&self.cfg) {
+                    Ok(code) => Some((payment, code)),
+                    Err(e) => {
+                        self.settlement_error(&payment.sid, e);
+                        return;
+                    }
+                },
+                Ok(None) => None,
+                Err(e) => {
+                    log!("payment recovery could not read the journal: {}", e);
+                    return;
+                }
+            }
+        };
+        self.check_clock();
+        if let Some((payment, code)) = completed {
+            match (payment.credit, code) {
+                (Credit::Access(_, entry), _) => self.refresh_recovered_credit(&entry.mac),
+                (Credit::Voucher { batch, .. }, Some(code)) => {
+                    let plan = Plan::parse(&batch.plan).unwrap_or(Plan::Hyper);
+                    self.publish_recovered_voucher(&payment.sid, &batch.buyer, plan, payment.pulses, payment.minutes, code);
+                }
+                _ => {}
+            }
+        }
         for sid in self.open_sids() {
             // checked for each record: a window may have opened since the list was read
             if self.is_live(&sid) {
                 continue;
             }
-            let rec_text = fs::read_to_string(format!("{}.rec", self.open_file(&sid))).ok();
-            if let Some(rec_text) = rec_text {
-                self.recover_recorded(&sid, &rec_text);
-                continue;
+            match fs::read_to_string(format!("{}.rec", self.open_file(&sid))) {
+                Ok(rec_text) => {
+                    self.recover_recorded(&sid, &rec_text);
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    log!("recover: could not read the marker for window {}: {}", &sid[..8], e);
+                    continue;
+                }
             }
             let Ok(text) = fs::read_to_string(self.open_file(&sid)) else { continue };
-            let f: Vec<&str> = text.split_whitespace().collect();
-            let (Some(mac), Some(plan), Some(wid)) = (f.first(), f.get(1).and_then(|p| Plan::parse(p)), f.get(2)) else {
-                let _ = fs::remove_file(self.open_file(&sid));
+            let Some(payment) = OpenPayment::parse(&text) else {
+                log!("recover: window {} has an unreadable payment record; left for the owner", &sid[..8]);
                 continue;
             };
-            let forfeit = f.get(3) == Some(&"1");
-            let voucher = f.get(4) == Some(&"1");
+            let (mac, plan, wid) = (payment.mac, payment.plan, payment.wid);
             let st = match self.box_.call(&sid, "status", "") {
                 Ok(b) if BoxLink::is_success(&b) => b,
                 _ => {
@@ -1365,33 +1580,64 @@ impl Core {
             if jget(&st, "state") != "idle" {
                 continue; // still armed or draining: its coins are not all counted yet
             }
-            let pulses = jget_u64(&st, "pulses").unwrap_or(0) as u32;
-            if pulses > MAX_PULSES {
-                log!("recover: window {} left as it is: the box reports {} pesos", &sid[..8], pulses);
+            let Some(pulses) = box_count(&st) else {
+                log!("recover: window {} left as it is: the box did not report a valid coin count", &sid[..8]);
                 continue;
-            }
+            };
             if pulses > 0 {
-                let minutes = minutes_for(&self.pricing(), plan, pulses);
-                if voucher {
+                let minutes = payment.minutes_due(&self.pricing(), pulses, 0);
+                if payment.voucher {
                     match self.record_voucher(&sid, mac, plan, wid, pulses, minutes, now_secs()) {
-                        Ok(_) => log!("recover: window {} made its voucher ({} coins, {} min) after a restart", &sid[..8], pulses, minutes),
+                        Ok(voucher) => {
+                            log!("recover: window {} made its voucher ({} coins, {} min)", &sid[..8], pulses, minutes);
+                            self.publish_recovered_voucher(&sid, mac, plan, pulses, minutes, voucher);
+                        }
                         Err(_) => continue,
                     }
                 } else {
-                    match self.record(&sid, mac, plan, wid, forfeit, pulses, minutes, now_secs()) {
+                    match self.record(&sid, mac, plan, wid, payment.forfeit, pulses, minutes, now_secs(), 0) {
                         Ok(()) => log!("recover: window {} credited ({} coins, {} min) after a restart", &sid[..8], pulses, minutes),
                         Err(_) => continue,
                     }
-                    let cur = self.nds.state(mac);
-                    if !cur.is_empty() && cur != "Authenticated" {
-                        let _ = self.reconnect(mac);
-                    }
+                    self.refresh_recovered_access(mac);
                 }
             }
             if self.ack(&sid) {
                 let _ = fs::remove_file(self.open_file(&sid));
                 let _ = fs::remove_file(format!("{}.rec", self.open_file(&sid)));
             }
+        }
+    }
+
+    fn publish_recovered_voucher(&self, sid: &str, mac: &str, plan: Plan, pulses: u32, minutes: u32, voucher: (String, u64)) {
+        let mut st = self.st.lock().unwrap();
+        if let Some((at, view)) = st.results.get_mut(mac) {
+            if matches!(view, View::PendingVoucher { sid: pending } if pending == sid) {
+                *at = now_secs();
+                *view = View::Final { plan, pulses, minutes, left: 0, online: false, voucher: Some(voucher) };
+                self.bump(&mut st);
+            }
+        }
+    }
+
+    fn refresh_recovered_access(&self, mac: &str) {
+        let cur = self.nds.state(mac);
+        if !cur.is_empty() && cur != "Authenticated" {
+            let _ = self.reconnect(mac);
+        }
+    }
+
+    fn refresh_recovered_credit(&self, mac: &str) {
+        let now = now_secs();
+        let (active, paused) = {
+            let _g = self.files.lock().unwrap();
+            let paused = roll::peek_state(&self.cfg.roll_path(), now, mac).is_some_and(|state| state.paused);
+            (roll::session_active(&self.cfg.roll_path(), now, mac), paused)
+        };
+        if paused {
+            self.slow_down_paused(mac, now);
+        } else if let Some(session) = active {
+            let _ = self.grant_session(mac, &session, now);
         }
     }
 
@@ -1406,28 +1652,28 @@ impl Core {
         if jget(&st, "state") != "idle" {
             return;
         }
-        let recorded = rec_text.split_whitespace().nth(1).and_then(|n| n.parse::<u32>().ok());
-        let boxed = jget_u64(&st, "pulses").unwrap_or(0) as u32;
+        let Some(boxed) = box_count(&st) else { return };
+        let recorded = if rec_text == "recorded\n" {
+            None // legacy voucher marker
+        } else if let Some(n) = rec_text.strip_prefix("recorded ").and_then(|n| n.strip_suffix('\n')).and_then(|n| n.parse::<u32>().ok()) {
+            Some(n)
+        } else {
+            log!("recover: window {} has an invalid payment marker", &sid[..8]);
+            return;
+        };
         if let Some(recorded) = recorded {
             let late = boxed.saturating_sub(recorded);
-            if late > 0 && boxed <= MAX_PULSES {
+            if late > 0 {
                 let opened = fs::read_to_string(self.open_file(sid)).unwrap_or_default();
-                let f: Vec<&str> = opened.split_whitespace().collect();
-                match (f.first(), f.get(1).and_then(|p| Plan::parse(p)), f.get(2), f.get(4) == Some(&"1")) {
-                    (Some(mac), Some(plan), Some(wid), false) => {
-                        let minutes = minutes_for(&self.pricing(), plan, late);
+                match OpenPayment::parse(&opened) {
+                    Some(payment) if !payment.voucher => {
+                        let (mac, plan, wid) = (payment.mac, payment.plan, payment.wid);
+                        let minutes = payment.minutes_due(&self.pricing(), boxed, recorded);
                         let late_wid = late_wid(wid, boxed);
-                        match self.record(sid, mac, plan, &late_wid, false, late, minutes, now_secs()) {
+                        match self.record(sid, mac, plan, &late_wid, false, late, minutes, now_secs(), recorded) {
                             Ok(()) => {
-                                // the marker now says every coin is credited: a failed acknowledgement below must not credit them twice
-                                let _ = write_synced(&format!("{}.rec", self.open_file(sid)), &format!("recorded {}\n", boxed));
                                 log!("recover: window {} credited {} late coins ({} min) to {}", &sid[..8], late, minutes, mac);
-                                if let Some(s) = {
-                                    let _g = self.files.lock().unwrap();
-                                    roll::session(&self.cfg.roll_path(), now_secs(), mac)
-                                } {
-                                    let _ = self.nds.grant(mac, s.minutes, s.down, s.up, s.qdown, s.qup);
-                                }
+                                self.refresh_recovered_credit(mac);
                             }
                             Err(_) => {
                                 log!(
@@ -1440,7 +1686,10 @@ impl Core {
                             }
                         }
                     }
-                    _ => log!("recover: window {} has {} late coins that cannot be credited (voucher or no record)", &sid[..8], late),
+                    _ => {
+                        log!("recover: window {} has {} late coins with no usable payment record; left for the owner", &sid[..8], late);
+                        return;
+                    }
                 }
             }
         }
@@ -1463,6 +1712,9 @@ impl Core {
             let (since, until) = (g.2, expected);
             let (moved_sessions, moved_ledger, moved_vouchers) = {
                 let _f = self.files.lock().unwrap();
+                if settlement::pending(&self.cfg) {
+                    return;
+                }
                 let s = roll::shift(&self.cfg.roll_path(), since, until, delta);
                 let l = ledger::shift(&self.cfg.revenue_path(), since, until, delta);
                 let v = crate::voucher::shift(&self.cfg.data_dir, since, until, delta);
@@ -1512,8 +1764,10 @@ impl Core {
         }
         {
             let _g = self.files.lock().unwrap();
-            roll::purge(&self.cfg.roll_path(), now_secs());
-            crate::voucher::prune(&self.cfg.data_dir, now_secs());
+            if !settlement::pending(&self.cfg) {
+                roll::purge(&self.cfg.roll_path(), now_secs());
+                crate::voucher::prune(&self.cfg.data_dir, now_secs());
+            }
         }
         let now = now_secs();
         let paying: std::collections::HashSet<String> =
@@ -1566,7 +1820,7 @@ impl Core {
     /// The owner cancels the unused codes of a voucher (the console).
     pub fn voucher_void(&self, batch: &str) -> bool {
         let _g = self.files.lock().unwrap();
-        crate::voucher::void_batch(&self.cfg.data_dir, batch)
+        !settlement::pending(&self.cfg) && crate::voucher::void_batch(&self.cfg.data_dir, batch)
     }
 }
 
@@ -1604,18 +1858,8 @@ fn late_wid(wid: &str, boxed: u32) -> String {
     format!("{}L{}", wid, boxed)
 }
 
-/// Write a small record and make sure it is on the flash (the file, then its folder) before saying so.
-fn write_synced(path: &str, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut f = fs::File::create(path)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    if let Some(dir) = std::path::Path::new(path).parent() {
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-    }
-    Ok(())
+fn box_count(status: &str) -> Option<u32> {
+    jget_u64(status, "pulses").filter(|n| *n <= u64::from(MAX_PULSES)).map(|n| n as u32)
 }
 
 #[cfg(test)]
@@ -1758,5 +2002,324 @@ mod tests {
             "the first recovery is still waiting on the box, on its own thread"
         );
         drop(held);
+    }
+
+    #[test]
+    fn rt01_settle_and_redeem_shift_stale_clock_before_mint() {
+        let now = now_secs();
+        let s0 = now - 7200;
+        // 1) Top-up settle() after a forward clock jump
+        let core = core_with_stale_clock("settle-rt01", s0 + 100, s0);
+        let roll_path = core.cfg.roll_path();
+        roll::save(&roll_path, &[entry("c1", MAC_A, 60, s0 + 50)]).unwrap();
+        let pr = core.pricing();
+        let v = core.settle("00000000000000000000000000000001", MAC_A, Plan::Hyper, "w-topup", false, 1, &pr, false);
+        assert!(matches!(v, View::Final { .. }), "top-up settle succeeded: {:?}", v);
+        let got = roll::load(&roll_path);
+        assert_eq!(got.len(), 1, "existing paid session shifted and preserved instead of deleted");
+        assert!(got[0].left(now_secs()) > 3600, "kept 60 min + added top-up time: {} s", got[0].left(now_secs()));
+
+        // 2) Voucher redeem() after a forward clock jump
+        let core_v = core_with_stale_clock("redeem-rt01", s0 + 100, s0);
+        let roll_v = core_v.cfg.roll_path();
+        roll::save(&roll_v, &[entry("c1", MAC_A, 60, s0 + 50)]).unwrap();
+        let issued = crate::voucher::issue(&core_v.cfg.data_dir, s0 + 50, MAC_B, "wv", "hyper", 15, 1).unwrap();
+        let added = core_v.redeem(MAC_A, &issued.code).expect("voucher should redeem after clock shift");
+        assert_eq!(added, 15);
+        let got_v = roll::load(&roll_v);
+        assert_eq!(got_v.len(), 1);
+        assert!(got_v[0].left(now_secs()) > 3600 + 800, "kept 60 min + added 15 min voucher: {} s", got_v[0].left(now_secs()));
+    }
+
+    #[test]
+    fn settle_does_not_ack_box_when_no_session_is_created() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let _srv = std::thread::spawn(move || {
+            while let Ok((mut s, _)) = l.accept() {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                use std::io::Write;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            }
+        });
+        let d = std::env::temp_dir().join(format!("pisoportal-nosess-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("open")).unwrap();
+        let mut cfg = Config::from_map(std::collections::HashMap::new());
+        cfg.data_dir = d.to_string_lossy().into_owned();
+        cfg.ndsctl = "/nonexistent/ndsctl".into();
+        cfg.gw_box = addr;
+        cfg.gw_key = "test-gateway-key-123456".into();
+        let core = Core::new(cfg);
+        let sid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let pr = core.pricing();
+        let v = core.settle(sid, MAC_A, Plan::Hyper, "w0", false, 0, &pr, true);
+        assert!(matches!(v, View::Error(ref e) if e == "NO_SESSION"), "expected NO_SESSION, got {:?}", v);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "must never call ack when NO_SESSION occurs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn topup_and_reconnect_preserve_fair_use_throttle_and_reset_offset() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("pisoportal-fair-pres-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let args_log = d.join("args.log");
+        let script = d.join("nds.sh");
+        let sh = format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\ncase \"$1\" in\n  json) printf '{{\"state\":\"Authenticated\"}}\\n' ;;\n  auth) echo \"ok\" ;;\n  deauth) echo \"ok\" ;;\nesac\n",
+            args_log.display()
+        );
+        std::fs::write(&script, sh).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::from_map(std::collections::HashMap::new());
+        cfg.data_dir = d.to_string_lossy().into_owned();
+        cfg.ndsctl = script.to_string_lossy().into_owned();
+        cfg.fair_down = 256;
+        cfg.fair_up = 128;
+        cfg.fair_throttle_min = 10;
+        let core = Core::new(cfg);
+        let now = now_secs();
+        core.st
+            .lock()
+            .unwrap()
+            .fair
+            .insert(MAC_A.into(), FairState { used_kb: 50_000, offset_kb: 12_345, throttled: true, since: now - 30 });
+        let s = roll::Session { minutes: 60, left_secs: 3600, up: 0, down: 0, qup: 0, qdown: 0, plan: Plan::Hyper };
+        assert!(core.grant_session(MAC_A, &s, now));
+
+        let logged = fs::read_to_string(&args_log).unwrap();
+        assert!(logged.contains(&format!("auth {} 60 128 256 0 0", MAC_A)), "granted at fair-use cap: {}", logged);
+        assert_eq!(core.st.lock().unwrap().fair.get(MAC_A).unwrap().offset_kb, 0, "offset_kb reset after openNDS re-auth");
+    }
+
+    #[test]
+    fn recover_recorded_keeps_paused_session_paused() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let _srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while let Ok((mut s, _)) = l.accept() {
+                let mut req = Vec::new();
+                let mut tmp = [0u8; 512];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let req = String::from_utf8_lossy(&req);
+                let body = if req.contains("/challenge") {
+                    r#"{"nonce":"0123456789abcdef0123456789abcdef"}"#
+                } else if req.contains("/status") {
+                    r#"{"success":true,"state":"idle","pulses":3}"#
+                } else {
+                    r#"{"success":true,"acknowledged_pulses":3}"#
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        let d = std::env::temp_dir().join(format!("pisoportal-rec-pause-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("open")).unwrap();
+        let mut cfg = Config::from_map(std::collections::HashMap::new());
+        cfg.data_dir = d.to_string_lossy().into_owned();
+        cfg.ndsctl = "/nonexistent/ndsctl".into();
+        cfg.gw_box = addr;
+        cfg.gw_key = "test-gateway-key-123456".into();
+        let core = Core::new(cfg);
+
+        let now = now_secs();
+        let sid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut e = entry("c1", MAC_A, 60, now - 120);
+        e.pa = now - 60;
+        e.rp = 3540;
+        roll::save(&core.cfg.roll_path(), &[e]).unwrap();
+        fs::write(d.join("open").join(sid), format!("{} hyper w1 0 0\n", MAC_A)).unwrap();
+        fs::write(d.join("open").join(format!("{}.rec", sid)), "recorded 1\n").unwrap();
+
+        core.recover_recorded(sid, "recorded 1\n");
+
+        let peeked = roll::peek_state(&core.cfg.roll_path(), now_secs(), MAC_A).unwrap();
+        assert!(peeked.paused, "recover_recorded must never unpause a paused customer");
+        assert!(peeked.left > 3540, "late coins added to paused remaining time: {} s", peeked.left);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn heal_is_not_blocked_once_window_publishes_early_final() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("pisoportal-heal-early-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let calls = d.join("calls.log");
+        let script = d.join("nds.sh");
+        let sh = format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\ncase \"$1\" in\n  json) if grep -q '^auth ' \"{}\"; then printf '{{\"state\":\"Authenticated\"}}\\n'; else printf '{{\"state\":\"Preauthenticated\"}}\\n'; fi ;;\n  auth) echo \"ok\" ;;\nesac\n",
+            calls.display(),
+            calls.display()
+        );
+        std::fs::write(&script, sh).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::from_map(std::collections::HashMap::new());
+        cfg.data_dir = d.to_string_lossy().into_owned();
+        cfg.ndsctl = script.to_string_lossy().into_owned();
+        let core = Core::new(cfg);
+        roll::save(&core.cfg.roll_path(), &[entry("c1", MAC_A, 60, now_secs())]).unwrap();
+        core.st.lock().unwrap().window = Some(Window {
+            sid: "cccccccccccccccccccccccccccccccc".into(),
+            wid: "w1".into(),
+            mac: MAC_A.into(),
+            plan: Plan::Hyper,
+            forfeit: false,
+            pricing: core.pricing(),
+            voucher: false,
+            state: WState::Closing,
+            pulses: 1,
+            last_seq: 1,
+            deadline: Instant::now(),
+            total: 10,
+            stop: true,
+            box_ended: true,
+            early: Some(View::Final { plan: Plan::Hyper, pulses: 1, minutes: 60, left: 3600, online: false, voucher: None }),
+        });
+
+        core.heal(MAC_A);
+        let log = fs::read_to_string(&calls).unwrap_or_default();
+        assert!(log.contains(&format!("auth {} ", MAC_A)), "heal() proceeded once window had early View::Final: {}", log);
+    }
+
+    #[test]
+    fn has_open_window_reflects_active_window() {
+        let cfg = Config::from_map(std::collections::HashMap::new());
+        let core = Core::new(cfg);
+        assert!(!core.has_open_window());
+        core.st.lock().unwrap().window = Some(Window {
+            sid: "dddddddddddddddddddddddddddddddd".into(),
+            wid: "w2".into(),
+            mac: MAC_A.into(),
+            plan: Plan::Hyper,
+            forfeit: false,
+            pricing: core.pricing(),
+            voucher: false,
+            state: WState::Armed,
+            pulses: 0,
+            last_seq: 0,
+            deadline: Instant::now(),
+            total: 10,
+            stop: false,
+            box_ended: false,
+            early: None,
+        });
+        assert!(core.has_open_window());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconnect_under_lock_does_not_deauth_already_authenticated_client() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("pisoportal-reconnect-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let state_file = d.join("state");
+        let log_file = d.join("calls.log");
+        fs::write(&state_file, "Preauthenticated").unwrap();
+        let script = d.join("nds.sh");
+        let sh = format!(
+            "#!/bin/sh\necho \"$*\" >> \"{log}\"\nSF=\"{sf}\"\ncase \"$1\" in\n  json) printf '{{\"state\":\"%s\"}}\\n' \"$(cat \"$SF\")\" ;;\n  deauth) printf 'Preauthenticated' > \"$SF\" ;;\n  auth) sleep 0.04; printf 'Authenticated' > \"$SF\"; echo \"ok\" ;;\nesac\n",
+            log = log_file.display(),
+            sf = state_file.display()
+        );
+        fs::write(&script, sh).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::from_map(std::collections::HashMap::new());
+        cfg.data_dir = d.to_string_lossy().into_owned();
+        cfg.ndsctl = script.to_string_lossy().into_owned();
+        let core = Core::new(cfg);
+        roll::save(&core.cfg.roll_path(), &[entry("c1", MAC_A, 60, now_secs())]).unwrap();
+
+        let c1 = Arc::clone(&core);
+        let h1 = std::thread::spawn(move || c1.reconnect(MAC_A));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(core.reconnect(MAC_A));
+        assert!(h1.join().unwrap());
+
+        let calls = fs::read_to_string(&log_file).unwrap();
+        assert!(!calls.contains("deauth"), "overlapping reconnect() calls must not deauth each other: {}", calls);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconnect_deauths_expired_session_but_keeps_paused_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("pisoportal-reconnect-exp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let state_file = d.join("state");
+        let log_file = d.join("calls.log");
+        fs::write(&state_file, "Authenticated").unwrap();
+        let script = d.join("nds.sh");
+        let sh = format!(
+            "#!/bin/sh\necho \"$*\" >> \"{log}\"\nSF=\"{sf}\"\ncase \"$1\" in\n  json) printf '{{\"state\":\"%s\"}}\\n' \"$(cat \"$SF\")\" ;;\n  deauth) printf 'Preauthenticated' > \"$SF\" ;;\n  auth) printf 'Authenticated' > \"$SF\"; echo \"ok\" ;;\nesac\n",
+            log = log_file.display(),
+            sf = state_file.display()
+        );
+        fs::write(&script, sh).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::from_map(std::collections::HashMap::new());
+        cfg.data_dir = d.to_string_lossy().into_owned();
+        cfg.ndsctl = script.to_string_lossy().into_owned();
+        let core = Core::new(cfg);
+        let now = now_secs();
+
+        // 1. New visitor (no roll row): zero ndsctl calls
+        assert!(!core.reconnect(MAC_B));
+        assert!(!log_file.exists(), "unknown device must not invoke ndsctl");
+
+        // 2. Paused device: stays Authenticated (no deauth)
+        let mut paused = entry("p1", MAC_A, 60, now - 60);
+        paused.pa = now - 10;
+        paused.rp = 1800;
+        roll::save(&core.cfg.roll_path(), &[paused]).unwrap();
+        assert!(!core.reconnect(MAC_A));
+        assert_eq!(fs::read_to_string(&state_file).unwrap(), "Authenticated", "paused client must stay authenticated");
+
+        // 3. Expired device: immediately deauthenticated
+        roll::save(&core.cfg.roll_path(), &[entry("e1", MAC_A, 1, now - 120)]).unwrap();
+        assert!(!core.reconnect(MAC_A));
+        assert_eq!(fs::read_to_string(&state_file).unwrap(), "Preauthenticated", "expired client must be deauthenticated");
+        let calls = fs::read_to_string(&log_file).unwrap();
+        assert!(calls.contains(&format!("deauth {}", MAC_A)), "expected deauth in log: {}", calls);
+        let _ = fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn recovery_uses_the_saved_tiers_for_the_whole_window() {
+        let current = Pricing::from_config(&Config::from_map(HashMap::new()));
+        let payment = OpenPayment::parse("aa:bb:cc:00:00:01 hyper wid 0 1\npricing-v1 1:6 3:50\n").unwrap();
+        assert!(payment.voucher);
+        assert_eq!(payment.minutes_due(&current, 3, 0), 50);
+        assert_eq!(payment.minutes_due(&current, 3, 2), 38);
+
+        for flags in ["0", "0 0"] {
+            let text = format!("aa:bb:cc:00:00:01 hyper wid {flags}\n");
+            let legacy = OpenPayment::parse(&text).unwrap();
+            assert!(!legacy.voucher);
+            assert_eq!(legacy.minutes_due(&current, 3, 0), 18);
+            assert_eq!(legacy.minutes_due(&current, 3, 2), 6);
+        }
+        assert!(OpenPayment::parse("aa:bb:cc:00:00:01 hyper wid 0 1\npricing-v1 1:6 3:\n").is_none());
+        assert!(OpenPayment::parse("aa:bb:cc:00:00:01 hyper wid 0 1\npricing-v2 1:6\n").is_none());
     }
 }

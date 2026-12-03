@@ -7,7 +7,8 @@ box counting the coin and the router seeing it, which is what was random in the 
 import os, time
 from harness import *
 
-env = Env(offset=90, COIN_POLL_MS="60000", COIN_FIRST_WAIT_SECONDS="3", COIN_IDLE_WAIT_SECONDS="2", COIN_MAX_SECONDS="8", COIN_DRAIN_SECONDS="3")
+env = Env(offset=90, COIN_POLL_MS="60000", COIN_FIRST_WAIT_SECONDS="3", COIN_IDLE_WAIT_SECONDS="2",
+          COIN_MAX_SECONDS="8", COIN_DRAIN_SECONDS="3", HYPER_TIERS="3:50")
 MAC = "aa:bb:cc:00:00:01"
 
 
@@ -29,21 +30,24 @@ try:
     env.nds_client(MAC)
 
     # ---- a kill after the box counted a coin and before the router saw it ----------------------------------------------------
-    env.set_box(busy=False, coins_at=[0.2], drop_events=True, expire=True)
+    env.set_box(busy=False, coins_at=[0.2, 0.4, 0.6], drop_events=True, expire=True)
     a = Cust("127.0.0.1", port=env.PP, reset=True)
     a.wait_state("idle", 5)
     a.send({"t": "start", "plan": "hyper"})
     check(a.wait_state("armed", 10) is not None, "the window opens")
-    time.sleep(1.0)   # the box has counted the coin (0.2 s); the router has not (no events, a 60 s poll)
+    time.sleep(1.0)   # the box has counted the three coins; the router has not (no events, a 60 s poll)
     check(open_files() != [], "the window is on flash while the box is armed, before any coin was seen")
     env.stop()   # kill -9, or a power cut
     a.close()
     check(pesos() == 0, "nothing was credited yet")
+    with open(f"{env.data}/settings.txt", "w") as settings:
+        settings.write("HYPER_TIERS=3:15\nHYPER_PRORATA_MIN=9\n")
     check(env.start(), "the portal starts again")
-    check(wait_until(lambda: pesos() == 1, 20), f"the coin the router never saw is credited after the restart: {env.revenue()!r}")
+    check(wait_until(lambda: pesos() == 3, 20), f"the coins the router never saw are credited after restart: {env.revenue()!r}")
+    check(env.roll().get(MAC, [""] * 6)[5] == "50", "recovery uses the original 3-peso tier despite the new pricing")
     check(wait_until(lambda: open_files() == [], 10), "and the window record is gone once the box is acknowledged")
     time.sleep(3)
-    check(pesos() == 1, "and credited once")
+    check(pesos() == 3, "and credited once")
     check(any(l.startswith("ack ") for l in env.boxlines()), "and the box was acknowledged")
 
     # ---- a window nobody put a coin into leaves nothing behind ----------------------------------------------------------------
@@ -56,8 +60,21 @@ try:
     check(b.wait_state("empty", 25) is not None, "and ends as empty")
     time.sleep(1.0)
     check(open_files() == [], f"an empty window leaves no record on flash: {open_files()}")
-    check(pesos() == 1, "and books nothing")
+    check(pesos() == 3, "and books nothing")
     b.close()
+
+    # A storage failure must leave the acceptor off.
+    os.rmdir(f"{env.data}/open")
+    with open(f"{env.data}/open", "w"):
+        pass
+    open(env.boxlog, "w").close()
+    c = Cust("127.0.0.1", port=env.PP, reset=True)
+    c.wait_state("idle", 5)
+    c.send({"t": "start", "plan": "hyper"})
+    error = c.wait_state("error", 5)
+    check(error is not None and error.get("e") == "ROLL_WRITE", f"a failed recovery write refuses the window: {error}")
+    check(not any(l.startswith("arm ") for l in env.boxlines()), "the box never arms without a recovery record")
+    c.close()
 finally:
     env.close()
 finish()

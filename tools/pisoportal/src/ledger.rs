@@ -8,7 +8,7 @@
 //! verifies on its own (the cheap hourly check reads one month) and `verify_all` follows the whole chain across the segments.
 use crate::util::sha256_hex;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 pub fn chain(prev: &str, line: &str) -> String {
     sha256_hex(format!("{}|{}", prev, line).as_bytes())[..12].to_string()
@@ -65,15 +65,110 @@ fn append_with(path: &str, now: u64, plan: &str, pesos: u32, minutes: u32, kind:
     let row = append_row(path, now, plan, pesos, minutes, kind);
     // the sale is on flash (or has failed) before anything is deleted; a prune that fails changes nothing about the sale
     if rolled {
-        match prune(path, budget) {
-            Ok(r) if !r.reached => {
-                eprintln!("ledger: could not bring the revenue files inside {} KB ({} months deleted)", budget.max_kb, r.deleted.len())
-            }
-            Err(e) => eprintln!("ledger: pruning old months failed: {}", e),
-            Ok(_) => {}
-        }
+        prune_after_roll(path, budget);
     }
     row
+}
+
+fn prune_after_roll(path: &str, budget: &Budget) {
+    match prune(path, budget) {
+        Ok(r) if !r.reached => {
+            eprintln!("ledger: could not bring the revenue files inside {} KB ({} months deleted)", budget.max_kb, r.deleted.len())
+        }
+        Err(e) => eprintln!("ledger: pruning old months failed: {}", e),
+        Ok(_) => {}
+    }
+}
+
+/// The ledger position recorded before a payment appends its row. The payment writer holds the files lock and prevents
+/// other ledger mutations until the journal is complete.
+pub struct AppendPosition {
+    pub offset: u64,
+    pub previous: String,
+    pub newline: bool,
+    pub rolled: bool,
+}
+
+impl AppendPosition {
+    pub fn parse(line: &str) -> Option<Self> {
+        let mut fields = line.split_whitespace();
+        let offset = fields.next()?.parse().ok()?;
+        let previous = fields.next()?;
+        if previous != "0" && !hash_ok(previous) {
+            return None;
+        }
+        let newline = match fields.next()? {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        let rolled = match fields.next()? {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        fields.next().is_none().then(|| Self { offset, previous: previous.into(), newline, rolled })
+    }
+
+    pub fn line(&self) -> String {
+        format!("{} {} {} {}", self.offset, self.previous, u8::from(self.newline), u8::from(self.rolled))
+    }
+}
+
+fn boundary(file: &mut fs::File, offset: u64) -> io::Result<(String, bool)> {
+    let from = offset.saturating_sub(512);
+    file.seek(SeekFrom::Start(from))?;
+    let mut tail = vec![0; (offset - from) as usize];
+    file.read_exact(&mut tail)?;
+    let text = String::from_utf8_lossy(&tail);
+    let previous = text.lines().rev().filter_map(|line| line.split(',').nth(5)).find(|h| hash_ok(h)).unwrap_or("0");
+    Ok((previous.into(), tail.last().is_some_and(|b| *b != b'\n')))
+}
+
+pub fn prepare_append(path: &str, now: u64) -> io::Result<AppendPosition> {
+    recover_roll(path)?;
+    let rolled = roll_if_new_month(path, now)?;
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(AppendPosition { offset: 0, previous: "0".into(), newline: false, rolled });
+        }
+        Err(e) => return Err(e),
+    };
+    let offset = file.metadata()?.len();
+    let (previous, newline) = boundary(&mut file, offset)?;
+    Ok(AppendPosition { offset, previous, newline, rolled })
+}
+
+/// Complete the prepared append, including a write interrupted mid-row. Accept only the expected bytes at this position.
+/// A complete matching row is synced again before the caller marks the payment complete.
+pub fn finish_append(path: &str, pos: &AppendPosition, now: u64, plan: &str, pesos: u32, minutes: u32, kind: &str) -> io::Result<()> {
+    let data = format!("{now},{plan},{pesos},{minutes},{kind}");
+    let prefix = if pos.newline { "\n" } else { "" };
+    let row = format!("{prefix}{data},{}\n", chain(&pos.previous, &data));
+    let mut f = fs::OpenOptions::new().read(true).write(true).create(pos.offset == 0).truncate(false).open(path)?;
+    let len = f.metadata()?.len();
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "ledger changed during payment settlement");
+    let written = len.checked_sub(pos.offset).filter(|n| *n <= row.len() as u64).ok_or_else(invalid)? as usize;
+    if boundary(&mut f, pos.offset)? != (pos.previous.clone(), pos.newline) {
+        return Err(invalid());
+    }
+    let mut existing = vec![0; written];
+    f.read_exact(&mut existing)?;
+    if !row.as_bytes().starts_with(&existing) {
+        return Err(invalid());
+    }
+    f.write_all(&row.as_bytes()[written..])?;
+    f.sync_all()?;
+    if pos.offset == 0 {
+        if let Some(dir) = std::path::Path::new(path).parent().and_then(|dir| fs::File::open(dir).ok()) {
+            let _ = dir.sync_all();
+        }
+    }
+    if pos.rolled {
+        prune_after_roll(path, &Budget::load(path));
+    }
+    Ok(())
 }
 
 fn append_row(path: &str, now: u64, plan: &str, pesos: u32, minutes: u32, kind: &str) -> std::io::Result<()> {

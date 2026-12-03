@@ -86,9 +86,9 @@ static void clearSessionCoinTx(const String& devId) {
     sessionTxCount = writeIdx;
 }
 
-static void acknowledgeSessionCoinTx(const String& txId) {
+static void acknowledgeSessionCoinTx(const String& devId, const String& txId) {
     for (int i = 0; i < sessionTxCount; i++) {
-        if (sessionTxList[i].txId == txId) {
+        if (sessionTxList[i].devId == devId && sessionTxList[i].txId == txId) {
             sessionTxList[i].acknowledged = true;
             return;
         }
@@ -171,6 +171,13 @@ bool accountRequestAuthorized(const char* op, const String& devId, const String&
     return false;
 }
 
+static bool requireRestoredPaymentQueue() {
+    if (isPaymentQueueRestored()) return true;
+    webServer.send(503, "application/json",
+                   "{\"success\":false,\"status\":\"error\",\"error\":\"STORAGE_UNAVAILABLE\"}");
+    return false;
+}
+
 void handleApiCoinslotArm() {
     String devId = webServer.hasArg("device_id") ? webServer.arg("device_id")
                                                  : (webServer.hasArg("id") ? webServer.arg("id") : "");
@@ -182,6 +189,7 @@ void handleApiCoinslotArm() {
             "{\"success\":false,\"status\":\"error\",\"error\":\"SETUP_REQUIRED\",\"message\":\"The box's admin password has not been changed yet.\"}");
         return;
     }
+    if (!requireRestoredPaymentQueue()) return;
     String reqIp = webServer.hasArg("ip") ? webServer.arg("ip") : "";
     reqIp.trim();
     if (reqIp.length() == 0 || reqIp == "127.0.0.1" || reqIp == "0.0.0.0") {
@@ -255,6 +263,7 @@ void handleApiCoinslotUnarm() {
                                                  : (webServer.hasArg("id") ? webServer.arg("id") : "");
     devId.trim();
     if (!coinslotRequestAuthorized("unarm", devId, "")) return;
+    if (!requireRestoredPaymentQueue()) return;
     if (devId.length() == 0) {
         devId = getActiveCoinSessionId();
     }
@@ -264,6 +273,7 @@ void handleApiCoinslotUnarm() {
 }
 
 void handleApiCoinslotStatus() {
+    if (!requireRestoredPaymentQueue()) return;
     String devId = webServer.hasArg("device_id") ? webServer.arg("device_id")
                                                  : (webServer.hasArg("id") ? webServer.arg("id") : "");
     devId.trim();
@@ -326,13 +336,21 @@ void handleApiCoinslotAck() {
     txId.trim();
     String devId = webServer.hasArg("device_id") ? webServer.arg("device_id") : "";
     devId.trim();
-    if (!coinslotRequestAuthorized("ack", devId, txId)) return;
-
-    if (txId.length() > 0) {
-        acknowledgeSessionCoinTx(txId);
-        if (devId.length() > 0) {
-            acknowledgePhonePayment(devId, txId);
+    bool bankOnly = webServer.uri() == "/api/coinslot/bank";
+    if (bankOnly) {
+        if (!coinslotSignatureValid("bank", devId, txId)) {
+            webServer.send(403, "application/json", "{\"success\":false,\"error\":\"AUTH_FAILED\"}");
+            return;
         }
+    } else if (!coinslotRequestAuthorized("ack", devId, txId)) {
+        return;
     }
+    if (!requireRestoredPaymentQueue()) return;
+
+    if (acknowledgePhonePayment(devId, txId, bankOnly) == PhonePaymentAck::Retry) {
+        webServer.send(503, "application/json", "{\"success\":false,\"error\":\"PAYMENT_PENDING\"}");
+        return;
+    }
+    acknowledgeSessionCoinTx(devId, txId);
     webServer.send(200, "application/json", "{\"success\":true,\"tx_id\":\"" + jsonEsc(txId) + "\"}");
 }

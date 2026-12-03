@@ -43,6 +43,14 @@ pub fn write_atomic_private(path: &str, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_mode(path, bytes, Some(0o600))
 }
 
+/// A file that has never been created starts empty. Other read failures must reach the writer.
+pub fn read_or_empty(path: &str) -> std::io::Result<Vec<u8>> {
+    match fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        result => result,
+    }
+}
+
 #[cfg_attr(not(unix), allow(unused_variables))]
 fn write_atomic_mode(path: &str, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
     use std::io::Write;

@@ -398,7 +398,16 @@ static void routeWebSocketHandshake(WiFiClient& newClient, const String& request
         return;
     }
 
-    // Mutex passed, slot acquired. Save the nonce and synchronize master clock.
+    // The phone treats the upgrade as ready when it falls back from HTTP arming.
+    if (!isPaymentStorageReady()) {
+        newClient.print(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+            "{\"error\":\"STORAGE_UNAVAILABLE\"}");
+        newClient.stop();
+        return;
+    }
+
+    // Save the nonce and synchronize master clock.
     recordDeviceNonce(reqDeviceId, ts);
     if (ts > 0) updateMasterTime(ts, reqDeviceId);
 
@@ -516,7 +525,7 @@ void processWebSocketServer() {
                             Serial.printf("[⚡ WS Port 81] Rejected ACK for '%s': missing or invalid signature\n",
                                           ackTxId.c_str());
                         }
-                        if (sigValid && acknowledgePhonePayment(ackDevId, ackTxId)) {
+                        if (sigValid && acknowledgePhonePayment(ackDevId, ackTxId) == PhonePaymentAck::Settled) {
                             Serial.printf("[⚡ WS Port 81] Durable phone ACK accepted for tx_id='%s' (device: %s)\n",
                                           ackTxId.c_str(), ackDevId.c_str());
                         }

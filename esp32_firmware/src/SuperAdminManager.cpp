@@ -212,6 +212,11 @@ void handleSuperAdminFactoryReset() {
                        "{\"status\":\"error\",\"message\":\"Unauthorized: Super Admin access required.\"}");
         return;
     }
+    if (!isPaymentQueueRestored()) {
+        webServer.send(503, "application/json",
+                       "{\"status\":\"error\",\"message\":\"Payment storage is unavailable.\"}");
+        return;
+    }
     if (!canPerformRebootOrOta()) {
         webServer.send(409, "application/json",
                        "{\"status\":\"error\",\"message\":\"BUSY: Unpersisted transactions in RAM\"}");

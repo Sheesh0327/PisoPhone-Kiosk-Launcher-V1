@@ -4,7 +4,6 @@
 //! Written atomically (temporary file in the same directory, then rename); the caller holds the process-wide lock.
 use crate::pricing::Plan;
 use crate::util::random_hex;
-use std::fs;
 
 /// How long a pause may last: time still unused after that is lost.
 pub const PAUSE_MAX_SECS: u64 = 86_400;
@@ -114,7 +113,11 @@ impl Entry {
 /// The sessions on file. Read as bytes and decoded leniently: one damaged byte used to make the whole roll read as empty, and the
 /// next payment then rewrote it with one line, ending every other customer's session.
 pub fn load(path: &str) -> Vec<Entry> {
-    fs::read(path).map(|b| String::from_utf8_lossy(&b).lines().filter_map(Entry::parse).collect()).unwrap_or_default()
+    load_for_write(path).unwrap_or_default()
+}
+
+pub fn load_for_write(path: &str) -> std::io::Result<Vec<Entry>> {
+    crate::util::read_or_empty(path).map(|b| String::from_utf8_lossy(&b).lines().filter_map(Entry::parse).collect())
 }
 
 pub fn save(path: &str, entries: &[Entry]) -> std::io::Result<()> {
@@ -150,6 +153,16 @@ pub enum Mode {
 }
 
 impl Mode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "new" => Some(Mode::New),
+            "topup" => Some(Mode::TopUp),
+            "switch" => Some(Mode::Switch),
+            "dup" => Some(Mode::Dup),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Mode::New => "new",
@@ -185,50 +198,65 @@ pub fn mint(
     down: u32,
     forfeit: bool,
 ) -> Result<Mode, MintError> {
+    let mut entries = load_for_write(path).map_err(|_| MintError::Io)?;
+    let (mode, entry) = plan_mint(&entries, now, mac, wid, plan, pulses, minutes, up, down, forfeit)?;
+    if apply_mint(&mut entries, &mode, &entry) {
+        save(path, &entries).map_err(|_| MintError::Io)?;
+    }
+    Ok(mode)
+}
+
+/// Compute the updated customer row without writing the roll so the payment can be recorded first.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_mint(
+    entries: &[Entry],
+    now: u64,
+    mac: &str,
+    wid: &str,
+    plan: Plan,
+    pulses: u32,
+    minutes: u32,
+    up: u32,
+    down: u32,
+    forfeit: bool,
+) -> Result<(Mode, Entry), MintError> {
     let mac = mac.to_lowercase();
-    let mut entries = load(path);
     let mut mode = Mode::New;
-    if let Some(i) = entries.iter().position(|e| e.mac == mac) {
-        let e = entries[i].clone();
+    if let Some(mut e) = entries.iter().find(|e| e.mac == mac).cloned() {
         if !wid.is_empty() && e.wid == wid && e.wf == 1 {
-            return Ok(Mode::Dup);
+            return Ok((Mode::Dup, e));
         }
         if e.left(now) > 0 {
             if e.plan() != plan {
                 if !forfeit {
                     return Err(MintError::Mismatch { plan: e.plan(), left: e.left(now) });
                 }
-                entries.remove(i);
                 mode = Mode::Switch;
             } else {
-                mode = Mode::TopUp;
+                e.tl += minutes as u64;
+                e.pesos += pulses;
+                e.wid = wid.to_string();
+                if e.pa != 0 {
+                    e.rp += minutes as u64 * 60;
+                }
+                e.wmin = minutes;
+                e.wp = pulses;
+                e.wf = 1;
+                return Ok((Mode::TopUp, e));
             }
-        } else {
-            entries.remove(i); // ran out: this payment starts a new session
         }
     }
-    if mode == Mode::TopUp {
-        let e = entries.iter_mut().find(|e| e.mac == mac).expect("found above");
-        e.tl += minutes as u64;
-        e.pesos += pulses;
-        e.wid = wid.to_string();
-        if e.pa != 0 {
-            e.rp += minutes as u64 * 60;
-        }
-        e.wmin = minutes;
-        e.wp = pulses;
-        e.wf = 1;
-    } else {
-        let code = new_code(&entries);
-        entries.push(Entry {
-            code,
+    Ok((
+        mode,
+        Entry {
+            code: new_code(entries),
             down,
             up,
             qdown: 0,
             qup: 0,
             tl: minutes as u64,
             fp: now,
-            mac: mac.clone(),
+            mac,
             pu: 0,
             pa: 0,
             rp: 0,
@@ -238,10 +266,27 @@ pub fn mint(
             wmin: minutes,
             wp: pulses,
             wf: 1,
-        });
+        },
+    ))
+}
+
+/// Install the row exactly once. Other customer rows are preserved.
+pub fn apply_mint(entries: &mut Vec<Entry>, mode: &Mode, entry: &Entry) -> bool {
+    if *mode == Mode::Dup {
+        return false;
     }
-    save(path, &entries).map_err(|_| MintError::Io)?;
-    Ok(mode)
+    if let Some(i) = entries.iter().position(|e| e.mac == entry.mac) {
+        if entries[i] == *entry {
+            return false;
+        }
+        if *mode == Mode::TopUp {
+            entries[i] = entry.clone();
+            return true;
+        }
+        entries.remove(i);
+    }
+    entries.push(entry.clone());
+    true
 }
 
 /// What a device may use right now. A paused session is RESUMED by this call (paying more coins resumes it; so does the
@@ -284,6 +329,12 @@ pub fn session_active(path: &str, now: u64, mac: &str) -> Option<Session> {
         return None;
     }
     session(path, now, mac)
+}
+
+/// True when `mac` has a recorded session on the roll whose paid or paused time has run out.
+pub fn is_expired(path: &str, now: u64, mac: &str) -> bool {
+    let entries = load(path);
+    find(&entries, mac).is_some_and(|e| e.left(now) == 0)
 }
 
 /// Read-only: seconds left and plan, if any.
@@ -414,6 +465,7 @@ pub fn purge(path: &str, now: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn a_clock_jump_moves_only_the_sessions_timed_with_the_stale_clock() {

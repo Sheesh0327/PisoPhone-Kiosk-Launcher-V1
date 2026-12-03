@@ -27,5 +27,11 @@ bool accountsReady();                    // false if the filesystem or memory wa
 accounts::AccountTable& accountsTable(); // only valid while accountsReady()
 uint32_t accountsNowS();                 // the box clock in seconds, 0 until a phone has set it
 void accountsCommit(bool urgent);        // urgent: save now (scan, name, sign-out, credit, delete); else within 30 s
+bool accountsFlush();                    // true once all current changes are saved
+
+// A slot's sign-in binding is stored once per login, outside the account file's legacy receipt history.
+constexpr uint64_t ACCOUNT_SESSION_NONCE_MASK = 0xFFFFFFFFFFFFULL;
+bool accountsSaveSession(uint8_t slot, uint16_t cardId, uint64_t nonce);
+uint64_t accountsSession(const accounts::Account& account);
 
 #endif // ACCOUNT_STORAGE_H

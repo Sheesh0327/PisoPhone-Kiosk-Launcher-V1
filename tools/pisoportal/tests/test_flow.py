@@ -309,6 +309,8 @@ try:
         check(er is not None and er["e"] == "NO_ANSWER", f"an answer with {mode} signature is refused: {er}")
         d.close()
     env.set_box(busy=False, coins_at=[0.3], sign="good")
+    check(wait_until(lambda: os.listdir(f"{env.data}/open") == [], 10),
+          "an uncertain arm is released and its empty record is cleared after the box answers with a valid signature")
     d = Cust("127.0.0.4", reset=True)
     d.wait_state("idle", 5)
     d.mark()
@@ -688,7 +690,7 @@ try:
         e3.close()
 
     # ---- the router restarts in the middle of a voucher window: the voucher is made once, the coins booked once --------------------------------
-    e4 = Env(offset=50, EMPTY_COOLDOWN="1")
+    e4 = Env(offset=50, EMPTY_COOLDOWN="1", HYPER_TIERS="4:55")
     try:
         e4.start()
         e4.nds_client(MAC_C)
@@ -705,6 +707,8 @@ try:
         c.close()
         e4.box_call("release", sid)
         time.sleep(1.2)
+        with open(f"{e4.data}/settings.txt", "w") as settings:
+            settings.write("HYPER_TIERS=4:18\nHYPER_PRORATA_MIN=8\n")
         e4.start()
         check(wait_until(lambda: os.path.exists(f"{e4.data}/voucher_batches.txt"), 10), "after the restart the coins the box still holds make the voucher")
         check(wait_until(lambda: os.listdir(f"{e4.data}/open") == [], 10), "and the box is acknowledged")
@@ -712,11 +716,11 @@ try:
         e4.stop()
         e4.start()
         time.sleep(2)
-        check(e4.revenue().count("\n") == 1 and ",hyper,4,24,vbuy," in e4.revenue() and open(f"{e4.data}/voucher_batches.txt").read().count("\n") == 1,
+        check(e4.revenue().count("\n") == 1 and ",hyper,4,55,vbuy," in e4.revenue() and open(f"{e4.data}/voucher_batches.txt").read().count("\n") == 1,
               "a second restart makes no second voucher and no second row: " + e4.revenue())
         c = Cust("127.0.0.3", port=e4.PP, reset=True)
         s = c.wait_state("idle", 5)
-        check(s is not None and len(s["vs"]) == 1 and s["vs"][0]["m"] == 24, f"the buyer's page lists it: {s}")
+        check(s is not None and len(s["vs"]) == 1 and s["vs"][0]["m"] == 55, f"the buyer's page lists it at the original price: {s}")
         c.close()
         rc, out = e4.cli("reconcile")
         check(rc == 0 and out.startswith("RECONCILE OK") and "ledger=4 " in out, "the coins of a voucher are part of the reconcile with the box: " + out)
@@ -967,6 +971,31 @@ try:
     check(env.get("/ping")[1] == "ok" and time.time() - t < 1, "while everybody else is still served at once")
     for h in hold + [extra]:
         h.close()
+
+    # ---- guest HTTP port-80 redirect: Host of LAN/admin/guest-without-port redirects to canonical portal URL ----
+    e_redir = Env(offset=62, PORTAL_BIND="127.0.0.1", CONSOLE_BIND="10.0.0.1")
+    try:
+        check(e_redir.start(), "portal starts with concrete PORTAL_BIND for redirect test")
+        import http.client
+        def rget(path, host):
+            c = http.client.HTTPConnection("127.0.0.1", e_redir.PP, timeout=10)
+            c.request("GET", path, headers={"Host": host})
+            r = c.getresponse()
+            body = r.read().decode()
+            hdrs = {k.lower(): v for k, v in r.getheaders()}
+            c.close()
+            return r.status, body, hdrs
+        want_loc = f"http://127.0.0.1:{e_redir.PP}/"
+        for h in ("10.0.0.1", "10.0.0.1:80", "admin.hub", "127.0.0.1", "127.0.0.1:80"):
+            st, _, hd = rget("/", h)
+            check(st == 302 and hd.get("location") == want_loc and hd.get("cache-control") == "no-store",
+                  f"Host {h} redirects to {want_loc}: got {st} {hd}")
+        st, b, _ = rget("/", f"127.0.0.1:{e_redir.PP}")
+        check(st == 200 and "TechNet" in b, f"Host 127.0.0.1:{e_redir.PP} serves splash page: {st}")
+        st, b, _ = rget("/ping", "10.0.0.1")
+        check(st == 200 and b == "ok", f"/ping never redirects: {st} {b}")
+    finally:
+        e_redir.close()
 finally:
     env.close()
 finish()
