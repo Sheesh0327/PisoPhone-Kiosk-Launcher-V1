@@ -309,6 +309,8 @@ try:
         check(er is not None and er["e"] == "NO_ANSWER", f"an answer with {mode} signature is refused: {er}")
         d.close()
     env.set_box(busy=False, coins_at=[0.3], sign="good")
+    check(wait_until(lambda: os.listdir(f"{env.data}/open") == [], 10),
+          "an uncertain arm is released and its empty record is cleared after the box answers with a valid signature")
     d = Cust("127.0.0.4", reset=True)
     d.wait_state("idle", 5)
     d.mark()
@@ -688,7 +690,7 @@ try:
         e3.close()
 
     # ---- the router restarts in the middle of a voucher window: the voucher is made once, the coins booked once --------------------------------
-    e4 = Env(offset=50, EMPTY_COOLDOWN="1")
+    e4 = Env(offset=50, EMPTY_COOLDOWN="1", HYPER_TIERS="4:55")
     try:
         e4.start()
         e4.nds_client(MAC_C)
@@ -705,6 +707,8 @@ try:
         c.close()
         e4.box_call("release", sid)
         time.sleep(1.2)
+        with open(f"{e4.data}/settings.txt", "w") as settings:
+            settings.write("HYPER_TIERS=4:18\nHYPER_PRORATA_MIN=8\n")
         e4.start()
         check(wait_until(lambda: os.path.exists(f"{e4.data}/voucher_batches.txt"), 10), "after the restart the coins the box still holds make the voucher")
         check(wait_until(lambda: os.listdir(f"{e4.data}/open") == [], 10), "and the box is acknowledged")
@@ -712,11 +716,11 @@ try:
         e4.stop()
         e4.start()
         time.sleep(2)
-        check(e4.revenue().count("\n") == 1 and ",hyper,4,24,vbuy," in e4.revenue() and open(f"{e4.data}/voucher_batches.txt").read().count("\n") == 1,
+        check(e4.revenue().count("\n") == 1 and ",hyper,4,55,vbuy," in e4.revenue() and open(f"{e4.data}/voucher_batches.txt").read().count("\n") == 1,
               "a second restart makes no second voucher and no second row: " + e4.revenue())
         c = Cust("127.0.0.3", port=e4.PP, reset=True)
         s = c.wait_state("idle", 5)
-        check(s is not None and len(s["vs"]) == 1 and s["vs"][0]["m"] == 24, f"the buyer's page lists it: {s}")
+        check(s is not None and len(s["vs"]) == 1 and s["vs"][0]["m"] == 55, f"the buyer's page lists it at the original price: {s}")
         c.close()
         rc, out = e4.cli("reconcile")
         check(rc == 0 and out.startswith("RECONCILE OK") and "ledger=4 " in out, "the coins of a voucher are part of the reconcile with the box: " + out)
