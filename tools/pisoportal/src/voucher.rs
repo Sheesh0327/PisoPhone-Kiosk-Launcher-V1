@@ -50,7 +50,7 @@ impl Batch {
         !self.wid.is_empty()
     }
 
-    fn line(&self) -> String {
+    pub fn line(&self) -> String {
         format!(
             "{},{},{},{},{},{},{},{},{},{},{},{},{}",
             self.id,
@@ -69,7 +69,7 @@ impl Batch {
         )
     }
 
-    fn parse(line: &str) -> Option<Batch> {
+    pub fn parse(line: &str) -> Option<Batch> {
         // (older lines end after the label: 10 or 11 fields)
         let f: Vec<&str> = line.trim_end().splitn(13, ',').collect();
         if f.len() < 10 {
@@ -201,11 +201,11 @@ fn hash_of(code: &str) -> String {
 // Read as bytes and decoded leniently: one damaged byte used to make the whole file read as empty, and the next write then
 // replaced every voucher with one line.
 fn load_batches(dir: &str) -> Vec<Batch> {
-    fs::read(batches_path(dir)).map(|b| String::from_utf8_lossy(&b).lines().filter_map(Batch::parse).collect()).unwrap_or_default()
+    batches_for_write(dir).unwrap_or_default()
 }
 
 fn load_codes(dir: &str) -> Vec<CodeRow> {
-    fs::read(codes_path(dir)).map(|b| String::from_utf8_lossy(&b).lines().filter_map(CodeRow::parse).collect()).unwrap_or_default()
+    codes_for_write(dir).unwrap_or_default()
 }
 
 fn write_atomic(path: &str, lines: impl Iterator<Item = String>) -> std::io::Result<()> {
@@ -214,6 +214,7 @@ fn write_atomic(path: &str, lines: impl Iterator<Item = String>) -> std::io::Res
 }
 
 /// What `issue` made (or found again).
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct Issued {
     pub batch: Batch,
@@ -225,22 +226,43 @@ pub struct Issued {
 
 /// The voucher a paid coin window buys: one code worth exactly `minutes` on `plan`, valid VALID_DAYS days, for the device `mac`.
 /// The same window (`wid`) never makes a second one: asked again, it returns the first (created = false).
+#[cfg(test)]
 pub fn issue(dir: &str, now: u64, mac: &str, wid: &str, plan: &str, minutes: u32, pesos: u32) -> Result<Issued, &'static str> {
+    let (batch, hash, existing) = plan_issue(dir, now, mac, wid, plan, minutes, pesos)?;
+    let code = apply_issue(dir, &batch, &hash, existing)?;
+    Ok(Issued { batch, code, created: !existing })
+}
+
+/// Prepare the batch and its code hash so recovery uses the same code. The clear code is never saved in the journal.
+pub fn plan_issue(
+    dir: &str,
+    now: u64,
+    mac: &str,
+    wid: &str,
+    plan: &str,
+    minutes: u32,
+    pesos: u32,
+) -> Result<(Batch, String, bool), &'static str> {
     if wid.is_empty() || minutes == 0 {
         return Err("INVALID");
     }
     if plan != "hyper" && plan != "endurance" {
         return Err("PLAN");
     }
-    let mut batches = load_batches(dir);
-    let mut rows = load_codes(dir);
+    let batches = batches_for_write(dir)?;
+    let rows = codes_for_write(dir)?;
     let sec = secret(dir).ok_or("IO")?;
     if let Some(b) = batches.iter().find(|b| b.wid == wid) {
-        return Ok(Issued { code: display(&derive(&sec, &b.salt, 0)), batch: b.clone(), created: false });
+        return Ok((b.clone(), hash_of(&derive(&sec, &b.salt, 0)), true));
     }
-    forget_old(&mut batches, &mut rows, now);
+    let id = loop {
+        let id = random_hex(6);
+        if !batches.iter().any(|b| b.id == id) && !rows.iter().any(|r| r.batch == id) {
+            break id;
+        }
+    };
     let batch = Batch {
-        id: random_hex(6),
+        id,
         salt: random_hex(32),
         count: 1,
         minutes,
@@ -259,13 +281,49 @@ pub fn issue(dir: &str, now: u64, mac: &str, wid: &str, plan: &str, minutes: u32
     if rows.iter().any(|r| r.hash == h) {
         return Err("COLLISION"); // never in practice: 50 bits and a few thousand codes
     }
-    rows.push(CodeRow { hash: h, batch: batch.id.clone(), used_at: 0, mac: String::new() });
-    batches.push(batch.clone());
-    fs::create_dir_all(dir).map_err(|_| "IO")?;
-    // the code row first: a crash between the two files leaves a row no batch owns (refused as an unknown code), never a voucher without one
-    write_atomic(&codes_path(dir), rows.iter().map(|r| r.line())).map_err(|_| "IO")?;
-    write_atomic(&batches_path(dir), batches.iter().map(|b| b.line())).map_err(|_| "IO")?;
-    Ok(Issued { code: display(&code), batch, created: true })
+    Ok((batch, h, false))
+}
+
+fn batches_for_write(dir: &str) -> Result<Vec<Batch>, &'static str> {
+    let data = crate::util::read_or_empty(&batches_path(dir)).map_err(|_| "IO")?;
+    Ok(String::from_utf8_lossy(&data).lines().filter_map(Batch::parse).collect())
+}
+
+fn codes_for_write(dir: &str) -> Result<Vec<CodeRow>, &'static str> {
+    let data = crate::util::read_or_empty(&codes_path(dir)).map_err(|_| "IO")?;
+    Ok(String::from_utf8_lossy(&data).lines().filter_map(CodeRow::parse).collect())
+}
+
+/// Write the code row before the batch becomes visible. Retrying after either write keeps the same voucher and usage state.
+pub fn apply_issue(dir: &str, batch: &Batch, hash: &str, existing: bool) -> Result<String, &'static str> {
+    let sec = read_secret(dir).ok_or("IO")?;
+    let code = derive(&sec, &batch.salt, 0);
+    if hash_of(&code) != hash {
+        return Err("KEY_CHANGED");
+    }
+    let mut batches = batches_for_write(dir)?;
+    let mut rows = codes_for_write(dir)?;
+    let saved = batches.iter().find(|b| b.wid == batch.wid || b.id == batch.id);
+    if saved.is_some_and(|b| b != batch) {
+        return Err("BATCH_CHANGED");
+    }
+    match rows.iter().find(|r| r.hash == hash) {
+        Some(row) if row.batch == batch.id => {}
+        Some(_) => return Err("COLLISION"),
+        None if saved.is_some() || existing => return Err("CODE_MISSING"),
+        None => {
+            rows.push(CodeRow { hash: hash.into(), batch: batch.id.clone(), used_at: 0, mac: String::new() });
+            write_atomic(&codes_path(dir), rows.iter().map(|r| r.line())).map_err(|_| "IO")?;
+        }
+    }
+    if saved.is_none() {
+        if existing {
+            return Err("BATCH_MISSING");
+        }
+        batches.push(batch.clone());
+        write_atomic(&batches_path(dir), batches.iter().map(|b| b.line())).map_err(|_| "IO")?;
+    }
+    Ok(display(&code))
 }
 
 /// Drop vouchers bought with coins that were used, expired or voided more than KEEP_DAYS ago (and, past MAX_KEPT, the oldest of

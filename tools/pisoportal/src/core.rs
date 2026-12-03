@@ -7,6 +7,7 @@ use crate::ledger;
 use crate::nds::Nds;
 use crate::pricing::{format_tier_list, minutes_for, minutes_for_table, rates, Plan, Pricing};
 use crate::roll::{self, MintError};
+use crate::settlement::{self, Credit, Payment};
 use crate::util::{jget, jget_u64, json_esc, now_secs, random_hex};
 use crate::voucher::Mine;
 use std::collections::HashMap;
@@ -644,6 +645,9 @@ impl Core {
         let rules = roll::PauseRules { max: self.cfg.pause_max, min_left: self.cfg.pause_min_left, min_pesos: self.cfg.pause_min_pesos };
         let r = {
             let _g = self.files.lock().unwrap();
+            if settlement::pending(&self.cfg) {
+                return Err(("io", 0));
+            }
             roll::pause(&self.cfg.roll_path(), now, mac, rules)
         };
         match r {
@@ -690,6 +694,9 @@ impl Core {
         let now = now_secs();
         let s = {
             let _g = self.files.lock().unwrap();
+            if settlement::pending(&self.cfg) {
+                return Err(("io", 0));
+            }
             if !roll::peek_state(&self.cfg.roll_path(), now, mac).is_some_and(|p| p.paused) {
                 return Err(("none", 0));
             }
@@ -740,6 +747,9 @@ impl Core {
         let dir = self.cfg.data_dir.clone();
         let result = (|| {
             let _g = self.files.lock().unwrap();
+            if settlement::pending(&self.cfg) {
+                return Err(("io", 0));
+            }
             let (batch, hash) = crate::voucher::lookup(&dir, now, code).map_err(|e| match e {
                 crate::voucher::RedeemError::Bad => ("bad", 0),
                 crate::voucher::RedeemError::Used => ("used", 0),
@@ -868,7 +878,7 @@ impl Core {
         }
         // Coins of an earlier window that are recorded but not yet acknowledged on the box must be settled first.
         self.recover();
-        if self.unacked() > 0 {
+        if settlement::pending(&self.cfg) || self.unacked() > 0 {
             return View::Error("ACK_PENDING".into());
         }
         let mut st = self.st.lock().unwrap();
@@ -1343,7 +1353,7 @@ impl Core {
         let now = now_secs();
         let v = match self.record_voucher(sid, mac, plan, wid, pulses, minutes, now) {
             Ok(v) => v,
-            Err(e) => return e,
+            Err(_) => return View::PendingVoucher { sid: sid.into() },
         };
         let result = View::Final { plan, pulses, minutes, left: 0, online: false, voucher: Some(v) };
         self.publish_early(sid, result.clone());
@@ -1366,23 +1376,24 @@ impl Core {
         now: u64,
     ) -> Result<(String, u64), View> {
         let _g = self.files.lock().unwrap();
-        match crate::voucher::issue(&self.cfg.data_dir, now, mac, wid, plan.as_str(), minutes, pulses) {
-            Ok(v) => {
-                if v.created {
-                    if let Err(e) = ledger::append(&self.cfg.revenue_path(), now, plan.as_str(), pulses, minutes, "vbuy") {
-                        log!("could not write the revenue ledger: {}", e);
-                    }
-                }
-                if let Err(e) = crate::util::write_atomic(&format!("{}.rec", self.open_file(sid)), b"recorded\n") {
-                    log!("window {} made its voucher, but its marker could not be written: {}", &sid[..8], e);
-                }
-                Ok((v.code, v.batch.expires))
-            }
-            Err(e) => {
-                log!("window {} not recorded: the voucher could not be made ({})", &sid[..8], e);
-                Err(View::Error("ROLL_WRITE".into()))
-            }
+        if settlement::pending(&self.cfg) {
+            return Err(View::Error("ACK_PENDING".into()));
         }
+        let (batch, hash, existing) = crate::voucher::plan_issue(&self.cfg.data_dir, now, mac, wid, plan.as_str(), minutes, pulses)
+            .map_err(|e| self.settlement_error(sid, e))?;
+        let mut payment = Payment::new(sid, now, pulses, minutes, pulses, Credit::Voucher { batch, hash, existing });
+        self.commit_payment(&mut payment)?.ok_or_else(|| View::Error("ROLL_WRITE".into()))
+    }
+
+    fn settlement_error(&self, sid: &str, e: impl std::fmt::Display) -> View {
+        log!("window {} could not complete payment settlement: {}", sid, e);
+        View::Error("ROLL_WRITE".into())
+    }
+
+    // Called with the files lock. The journal must exist before the first entitlement or ledger write.
+    fn commit_payment(&self, payment: &mut Payment) -> Result<Option<(String, u64)>, View> {
+        payment.save(&self.cfg).map_err(|e| self.settlement_error(&payment.sid, e))?;
+        payment.finish(&self.cfg).map_err(|e| self.settlement_error(&payment.sid, e))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1398,30 +1409,19 @@ impl Core {
         now: u64,
         credited: u32,
     ) -> Result<(), View> {
-        let (down, up) = rates(&self.pricing(), plan);
-        match roll::mint(&self.cfg.roll_path(), now, mac, wid, plan, pulses, minutes, up, down, forfeit) {
-            Ok(mode) => {
-                if mode != roll::Mode::Dup {
-                    if let Err(e) = ledger::append(&self.cfg.revenue_path(), now, plan.as_str(), pulses, minutes, mode.as_str()) {
-                        log!("could not write the revenue ledger: {}", e);
-                    }
-                }
-                // the pesos credited, so recovery can tell coins the box counted after the router stopped looking
-                let marker = format!("recorded {}\n", credited + pulses);
-                if let Err(e) = crate::util::write_atomic(&format!("{}.rec", self.open_file(sid)), marker.as_bytes()) {
-                    log!("window {} recorded, but its marker could not be written: {}", &sid[..8], e);
-                }
-                Ok(())
-            }
-            Err(MintError::Mismatch { plan: p, left }) => {
-                log!("window {} not recorded: {} still has time on {}", &sid[..8], mac, p.as_str());
-                Err(View::Mismatch { plan: p, left })
-            }
-            Err(MintError::Io) => {
-                log!("window {} not recorded: the roll could not be written", &sid[..8]);
-                Err(View::Error("ROLL_WRITE".into()))
-            }
+        if settlement::pending(&self.cfg) {
+            return Err(View::Error("ACK_PENDING".into()));
         }
+        let (down, up) = rates(&self.pricing(), plan);
+        let entries = roll::load_for_write(&self.cfg.roll_path()).map_err(|e| self.settlement_error(sid, e))?;
+        let (mode, entry) = match roll::plan_mint(&entries, now, mac, wid, plan, pulses, minutes, up, down, forfeit) {
+            Ok(credit) => credit,
+            Err(MintError::Mismatch { plan, left }) => return Err(View::Mismatch { plan, left }),
+            Err(MintError::Io) => return Err(View::Error("ROLL_WRITE".into())),
+        };
+        let mut payment = Payment::new(sid, now, pulses, minutes, credited + pulses, Credit::Access(mode, entry));
+        self.commit_payment(&mut payment)?;
+        Ok(())
     }
 
     /// Record a closed window on the roll and open/resume the session atomically under one `files` lock and timestamp.
@@ -1509,16 +1509,51 @@ impl Core {
     /// holds are credited once (a recorded window is only acknowledged), then acknowledged.
     pub fn recover(&self) {
         let _one = self.recovering.lock().unwrap();
+        // Replay on local storage even if the coin box is still offline. The journal's append position must survive
+        // any clock correction or monthly rotation until its revenue row is finished.
+        let completed = {
+            let _g = self.files.lock().unwrap();
+            match Payment::load(&self.cfg) {
+                Ok(Some(mut payment)) => match payment.finish(&self.cfg) {
+                    Ok(code) => Some((payment, code)),
+                    Err(e) => {
+                        self.settlement_error(&payment.sid, e);
+                        return;
+                    }
+                },
+                Ok(None) => None,
+                Err(e) => {
+                    log!("payment recovery could not read the journal: {}", e);
+                    return;
+                }
+            }
+        };
         self.check_clock();
+        if let Some((payment, code)) = completed {
+            match (payment.credit, code) {
+                (Credit::Access(_, entry), _) => self.refresh_recovered_credit(&entry.mac),
+                (Credit::Voucher { batch, .. }, Some(code)) => {
+                    let plan = Plan::parse(&batch.plan).unwrap_or(Plan::Hyper);
+                    self.publish_recovered_voucher(&payment.sid, &batch.buyer, plan, payment.pulses, payment.minutes, code);
+                }
+                _ => {}
+            }
+        }
         for sid in self.open_sids() {
             // checked for each record: a window may have opened since the list was read
             if self.is_live(&sid) {
                 continue;
             }
-            let rec_text = fs::read_to_string(format!("{}.rec", self.open_file(&sid))).ok();
-            if let Some(rec_text) = rec_text {
-                self.recover_recorded(&sid, &rec_text);
-                continue;
+            match fs::read_to_string(format!("{}.rec", self.open_file(&sid))) {
+                Ok(rec_text) => {
+                    self.recover_recorded(&sid, &rec_text);
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    log!("recover: could not read the marker for window {}: {}", &sid[..8], e);
+                    continue;
+                }
             }
             let Ok(text) = fs::read_to_string(self.open_file(&sid)) else { continue };
             let Some(payment) = OpenPayment::parse(&text) else {
@@ -1545,25 +1580,17 @@ impl Core {
             if jget(&st, "state") != "idle" {
                 continue; // still armed or draining: its coins are not all counted yet
             }
-            let pulses = jget_u64(&st, "pulses").unwrap_or(0) as u32;
-            if pulses > MAX_PULSES {
-                log!("recover: window {} left as it is: the box reports {} pesos", &sid[..8], pulses);
+            let Some(pulses) = box_count(&st) else {
+                log!("recover: window {} left as it is: the box did not report a valid coin count", &sid[..8]);
                 continue;
-            }
+            };
             if pulses > 0 {
                 let minutes = payment.minutes_due(&self.pricing(), pulses, 0);
                 if payment.voucher {
                     match self.record_voucher(&sid, mac, plan, wid, pulses, minutes, now_secs()) {
                         Ok(voucher) => {
                             log!("recover: window {} made its voucher ({} coins, {} min)", &sid[..8], pulses, minutes);
-                            let mut st = self.st.lock().unwrap();
-                            if let Some((at, view @ View::PendingVoucher { .. })) = st.results.get_mut(mac) {
-                                if matches!(view, View::PendingVoucher { sid: pending } if *pending == sid) {
-                                    *at = now_secs();
-                                    *view = View::Final { plan, pulses, minutes, left: 0, online: false, voucher: Some(voucher) };
-                                    self.bump(&mut st);
-                                }
-                            }
+                            self.publish_recovered_voucher(&sid, mac, plan, pulses, minutes, voucher);
                         }
                         Err(_) => continue,
                     }
@@ -1572,16 +1599,45 @@ impl Core {
                         Ok(()) => log!("recover: window {} credited ({} coins, {} min) after a restart", &sid[..8], pulses, minutes),
                         Err(_) => continue,
                     }
-                    let cur = self.nds.state(mac);
-                    if !cur.is_empty() && cur != "Authenticated" {
-                        let _ = self.reconnect(mac);
-                    }
+                    self.refresh_recovered_access(mac);
                 }
             }
             if self.ack(&sid) {
                 let _ = fs::remove_file(self.open_file(&sid));
                 let _ = fs::remove_file(format!("{}.rec", self.open_file(&sid)));
             }
+        }
+    }
+
+    fn publish_recovered_voucher(&self, sid: &str, mac: &str, plan: Plan, pulses: u32, minutes: u32, voucher: (String, u64)) {
+        let mut st = self.st.lock().unwrap();
+        if let Some((at, view)) = st.results.get_mut(mac) {
+            if matches!(view, View::PendingVoucher { sid: pending } if pending == sid) {
+                *at = now_secs();
+                *view = View::Final { plan, pulses, minutes, left: 0, online: false, voucher: Some(voucher) };
+                self.bump(&mut st);
+            }
+        }
+    }
+
+    fn refresh_recovered_access(&self, mac: &str) {
+        let cur = self.nds.state(mac);
+        if !cur.is_empty() && cur != "Authenticated" {
+            let _ = self.reconnect(mac);
+        }
+    }
+
+    fn refresh_recovered_credit(&self, mac: &str) {
+        let now = now_secs();
+        let (active, paused) = {
+            let _g = self.files.lock().unwrap();
+            let paused = roll::peek_state(&self.cfg.roll_path(), now, mac).is_some_and(|state| state.paused);
+            (roll::session_active(&self.cfg.roll_path(), now, mac), paused)
+        };
+        if paused {
+            self.slow_down_paused(mac, now);
+        } else if let Some(session) = active {
+            let _ = self.grant_session(mac, &session, now);
         }
     }
 
@@ -1596,11 +1652,18 @@ impl Core {
         if jget(&st, "state") != "idle" {
             return;
         }
-        let recorded = rec_text.split_whitespace().nth(1).and_then(|n| n.parse::<u32>().ok());
-        let boxed = jget_u64(&st, "pulses").unwrap_or(0) as u32;
+        let Some(boxed) = box_count(&st) else { return };
+        let recorded = if rec_text == "recorded\n" {
+            None // legacy voucher marker
+        } else if let Some(n) = rec_text.strip_prefix("recorded ").and_then(|n| n.strip_suffix('\n')).and_then(|n| n.parse::<u32>().ok()) {
+            Some(n)
+        } else {
+            log!("recover: window {} has an invalid payment marker", &sid[..8]);
+            return;
+        };
         if let Some(recorded) = recorded {
             let late = boxed.saturating_sub(recorded);
-            if late > 0 && boxed <= MAX_PULSES {
+            if late > 0 {
                 let opened = fs::read_to_string(self.open_file(sid)).unwrap_or_default();
                 match OpenPayment::parse(&opened) {
                     Some(payment) if !payment.voucher => {
@@ -1610,18 +1673,7 @@ impl Core {
                         match self.record(sid, mac, plan, &late_wid, false, late, minutes, now_secs(), recorded) {
                             Ok(()) => {
                                 log!("recover: window {} credited {} late coins ({} min) to {}", &sid[..8], late, minutes, mac);
-                                let now = now_secs();
-                                let (active, paused) = {
-                                    let _g = self.files.lock().unwrap();
-                                    let p = roll::peek_state(&self.cfg.roll_path(), now, mac).is_some_and(|st| st.paused);
-                                    let s = if p { None } else { roll::session_active(&self.cfg.roll_path(), now, mac) };
-                                    (s, p)
-                                };
-                                if paused {
-                                    self.slow_down_paused(mac, now);
-                                } else if let Some(s) = active {
-                                    let _ = self.grant_session(mac, &s, now);
-                                }
+                                self.refresh_recovered_credit(mac);
                             }
                             Err(_) => {
                                 log!(
@@ -1660,6 +1712,9 @@ impl Core {
             let (since, until) = (g.2, expected);
             let (moved_sessions, moved_ledger, moved_vouchers) = {
                 let _f = self.files.lock().unwrap();
+                if settlement::pending(&self.cfg) {
+                    return;
+                }
                 let s = roll::shift(&self.cfg.roll_path(), since, until, delta);
                 let l = ledger::shift(&self.cfg.revenue_path(), since, until, delta);
                 let v = crate::voucher::shift(&self.cfg.data_dir, since, until, delta);
@@ -1709,8 +1764,10 @@ impl Core {
         }
         {
             let _g = self.files.lock().unwrap();
-            roll::purge(&self.cfg.roll_path(), now_secs());
-            crate::voucher::prune(&self.cfg.data_dir, now_secs());
+            if !settlement::pending(&self.cfg) {
+                roll::purge(&self.cfg.roll_path(), now_secs());
+                crate::voucher::prune(&self.cfg.data_dir, now_secs());
+            }
         }
         let now = now_secs();
         let paying: std::collections::HashSet<String> =
@@ -1763,7 +1820,7 @@ impl Core {
     /// The owner cancels the unused codes of a voucher (the console).
     pub fn voucher_void(&self, batch: &str) -> bool {
         let _g = self.files.lock().unwrap();
-        crate::voucher::void_batch(&self.cfg.data_dir, batch)
+        !settlement::pending(&self.cfg) && crate::voucher::void_batch(&self.cfg.data_dir, batch)
     }
 }
 
@@ -1799,6 +1856,10 @@ pub fn run_event_listener(core: Arc<Core>) {
 /// late round of the same window (more coins, a different total) is a new payment and not taken for the first one again (RT-07).
 fn late_wid(wid: &str, boxed: u32) -> String {
     format!("{}L{}", wid, boxed)
+}
+
+fn box_count(status: &str) -> Option<u32> {
+    jget_u64(status, "pulses").filter(|n| *n <= u64::from(MAX_PULSES)).map(|n| n as u32)
 }
 
 #[cfg(test)]

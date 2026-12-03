@@ -30,6 +30,7 @@ mod qr;
 mod reconcile;
 mod roll;
 mod send;
+mod settlement;
 mod update;
 mod util;
 mod voucher;
