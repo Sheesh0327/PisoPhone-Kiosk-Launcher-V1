@@ -10,6 +10,9 @@ enum class PaymentResult {
     /** Identical receipt already exists; acknowledged without extending time. */
     ALREADY_APPLIED,
 
+    /** The card session ended. Ask the box to bank the payment. */
+    BANK_ONLY,
+
     /** Transaction ID already exists but with different payment values. */
     CONFLICT,
 

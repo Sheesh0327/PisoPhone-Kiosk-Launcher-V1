@@ -12,6 +12,7 @@ namespace ack {
 
 struct Fields {
     bool okPrefix = false; // starts with "OK" or "ALREADY_PROCESSED"
+    bool bankOnly = false;
     bool hasTx = false, hasDev = false, hasTs = false, hasSig = false;
     std::string tx, dev, ts, sig;
 };
@@ -19,6 +20,7 @@ struct Fields {
 inline Fields parseAckBody(const std::string& body) {
     Fields f;
     f.okPrefix = body.compare(0, 2, "OK") == 0 || body.compare(0, 17, "ALREADY_PROCESSED") == 0;
+    f.bankOnly = body.compare(0, 10, "BANK_ONLY:") == 0;
     size_t start = 0;
     while (start <= body.size()) {
         size_t end = body.find(':', start);

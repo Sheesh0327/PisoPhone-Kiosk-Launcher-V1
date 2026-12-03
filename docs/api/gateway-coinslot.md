@@ -142,14 +142,20 @@ Every call comes from a paired, active phone and is signed with the box secret: 
 While a player is signed in the phone adds `acct` (the card number), `atime` and `asig` to its heartbeat, where `asig` signs
 `v1:acct_report:<deviceId>:<ts>:<acct>:<atime>` (the heartbeat's own signature does not cover these). The box lowers the balance to
 `atime` if it is lower; **a report can never raise a balance**. The heartbeat answer carries `"acct":"<number or empty>"`, `acct_name`
-and `acct_bal`: the box's view of who is signed in on that slot. A phone that is still signed in locally but sees `acct` empty twice in a
-row has been signed out by the box and locks.
+and `acct_bal`, which report who is signed in on that slot. A phone that sees its card missing or replaced twice in a row ends the local session.
 
 ### Coins and silent phones
 
-When the phone acknowledges a coin (`ack`), the box adds the coin's seconds to the account signed in on that phone, once per `tx_id`,
-before the queued payment is erased. A phone that stops reporting for 90 s is signed out by the box; the account keeps the last
-reported balance.
+The box records the card when a coin enters the queue. A successful card scan returns a `coin_session` nonce. Coin IDs carry that
+nonce in a `-s<12 hex digits>` suffix. The existing coin proof covers the full ID for WebSocket, status polling, and HTTP push.
+The all-zero suffix identifies an anonymous payment. IDs without a suffix follow the legacy delivery rules.
+The box stores its sign-in bindings outside the account file so a firmware rollback still sees the original receipt history.
+
+The phone extends the live timer only for the matching session and commits the time with its receipt. After the session closes,
+the phone can request banking using `/api/coinslot/bank` with the `bank` action in the signed request, or `BANK_ONLY` in a push reply
+with `:bank` appended to the signed acknowledgment message. The box waits until the original card is signed out before banking
+new credit so an active timer report cannot erase it. Both acknowledgment paths save the card credit once before erasing it from
+the queue. A phone that stops reporting for 90 seconds is signed out by the box and the card keeps the last reported balance.
 
 ### Pruning, storage and limits
 

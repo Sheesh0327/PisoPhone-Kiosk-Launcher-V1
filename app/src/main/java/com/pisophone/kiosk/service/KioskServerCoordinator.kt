@@ -122,13 +122,15 @@ class KioskServerCoordinator(
     }
 
     /** Ends the paid session (blocking Room work — call off the main thread) and locks. */
-    fun lockAndResetSession() {
-        val previousState = stateManager.appState.value
-        val resetState = paymentRepo.resetSessionBlocking()
+    fun lockAndResetSession(
+        resetState: com.pisophone.kiosk.db.PaidSessionState? = null,
+        previousState: Int = stateManager.appState.value,
+    ) {
+        val state = resetState ?: paymentRepo.resetSessionBlocking()
         stateManager.applySessionUpdate(
-            deadlineMs = resetState.sessionExpiryDeadlineMs,
-            remainingSeconds = resetState.sessionTimeRemaining,
-            revision = resetState.revision,
+            deadlineMs = state.sessionExpiryDeadlineMs,
+            remainingSeconds = state.sessionTimeRemaining,
+            revision = state.revision,
             targetAppState = SessionRules.hardLocked(),
         )
         stateManager.coinsInserted.value = 0

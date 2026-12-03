@@ -22,6 +22,11 @@ int main() {
     f = ack::parseAckBody("ALREADY_PROCESSED:tx_id=a:device_id=b:ts=5:v_sig=ff");
     CHECK(f.okPrefix && f.tx == "a" && f.dev == "b" && f.ts == "5" && f.sig == "ff");
 
+    f = ack::parseAckBody("BANK_ONLY:tx_id=a:device_id=b:ts=5:v_sig=ff");
+    CHECK(f.bankOnly && !f.okPrefix && f.tx == "a" && f.dev == "b" && f.ts == "5" && f.sig == "ff");
+    f = ack::parseAckBody("OK:tx_id=a:device_id=b:ts=5:v_sig=ff:BANK_ONLY");
+    CHECK(!f.bankOnly && f.okPrefix);
+
     // plain answers without fields
     f = ack::parseAckBody("OK");
     CHECK(f.okPrefix && !f.hasTx && !f.hasDev && !f.hasSig && !f.hasTs);

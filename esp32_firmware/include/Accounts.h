@@ -199,6 +199,7 @@ public:
         Account& a = rows_[i];
         if (slot == 0) return Result::INTERNAL;
         if (a.signedInSlot != 0 && a.signedInSlot != slot) return Result::ALREADY_SIGNED_IN;
+        signOutSlot(slot, nowS);
         a.signedInSlot = slot;
         a.lastActiveS = nowS;
         return Result::OK;
@@ -227,14 +228,18 @@ public:
 
     // A queue slot cannot hold another transaction until this one is erased. Keep its receipt in that slot of the
     // existing on-disk transaction ring so no number of credits in other slots can evict it.
-    Result creditQueuedPayment(size_t queueSlot, uint32_t id, uint32_t sec, const std::string& txId, uint32_t nowS) {
+    Result creditQueuedPayment(size_t queueSlot, uint32_t id, uint32_t sec, const std::string& txId, uint32_t nowS,
+                               bool bankOnly = false) {
         if (queueSlot >= PAYMENT_QUEUE_SLOTS || txId.empty()) return Result::INTERNAL;
         uint64_t hash = txHash("pay:" + txId);
         if (txRing_[queueSlot] == hash) return Result::DUPLICATE_TX;
         int i = indexOf(id);
         if (i < 0) return Result::NO_SUCH_ACCOUNT;
-        txRing_[queueSlot] = hash;
         Account& a = rows_[i];
+        // The signed-in phone can reduce the balance to its remaining time. Time that was never added to its timer
+        // must wait for sign-out. A saved receipt can still complete an interrupted queue erase.
+        if (bankOnly && a.signedInSlot != 0) return Result::ALREADY_SIGNED_IN;
+        txRing_[queueSlot] = hash;
         a.balanceSec = (sec > UINT32_MAX - a.balanceSec) ? UINT32_MAX : a.balanceSec + sec;
         if (sec > 0) a.everFunded = true;
         a.lastActiveS = nowS;

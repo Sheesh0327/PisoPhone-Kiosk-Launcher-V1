@@ -97,6 +97,7 @@ void setupWebServer() {
     webServer.on("/api/coinslot/unarm", HTTP_ANY, handleApiCoinslotUnarm);
     webServer.on("/api/coinslot/status", HTTP_GET, handleApiCoinslotStatus);
     webServer.on("/api/coinslot/ack", HTTP_ANY, handleApiCoinslotAck);
+    webServer.on("/api/coinslot/bank", HTTP_ANY, handleApiCoinslotAck);
 
     // Player accounts (QR cards): phone calls are signed; the admin list and changes sit behind the admin login
     webServer.on("/api/account/scan", HTTP_ANY, handleApiAccountScan);

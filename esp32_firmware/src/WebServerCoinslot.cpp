@@ -336,10 +336,18 @@ void handleApiCoinslotAck() {
     txId.trim();
     String devId = webServer.hasArg("device_id") ? webServer.arg("device_id") : "";
     devId.trim();
-    if (!coinslotRequestAuthorized("ack", devId, txId)) return;
+    bool bankOnly = webServer.uri() == "/api/coinslot/bank";
+    if (bankOnly) {
+        if (!coinslotSignatureValid("bank", devId, txId)) {
+            webServer.send(403, "application/json", "{\"success\":false,\"error\":\"AUTH_FAILED\"}");
+            return;
+        }
+    } else if (!coinslotRequestAuthorized("ack", devId, txId)) {
+        return;
+    }
     if (!requireRestoredPaymentQueue()) return;
 
-    if (acknowledgePhonePayment(devId, txId) == PhonePaymentAck::Retry) {
+    if (acknowledgePhonePayment(devId, txId, bankOnly) == PhonePaymentAck::Retry) {
         webServer.send(503, "application/json", "{\"success\":false,\"error\":\"PAYMENT_PENDING\"}");
         return;
     }

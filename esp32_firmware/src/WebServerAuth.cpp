@@ -32,6 +32,7 @@
 struct WorkerAck {
     char deviceId[97]; // PaymentRecord::targetId is the same size
     char txId[64];     // PaymentRecord::txId is the same size
+    bool bankOnly;
 };
 static const int WORKER_ACK_QUEUE_LEN = 16;
 static QueueHandle_t workerAckQueue = NULL;
@@ -43,7 +44,7 @@ void initWorkerAckQueue() {
 // Runs on the AuthWorker task: only copies the ids into the queue. If the queue is full or missing the payment simply stays
 // queued on the box and is offered again in 10 s; the phone then answers ALREADY_PROCESSED with a signed acknowledgement,
 // so nothing is lost by dropping an event here.
-static bool postWorkerAck(const String& deviceId, const String& txId) {
+static bool postWorkerAck(const String& deviceId, const String& txId, bool bankOnly) {
     if (workerAckQueue == NULL || deviceId.length() >= sizeof(WorkerAck::deviceId) ||
         txId.length() >= sizeof(WorkerAck::txId)) {
         return false;
@@ -52,6 +53,7 @@ static bool postWorkerAck(const String& deviceId, const String& txId) {
     memset(&ack, 0, sizeof(ack));
     strncpy(ack.deviceId, deviceId.c_str(), sizeof(ack.deviceId) - 1);
     strncpy(ack.txId, txId.c_str(), sizeof(ack.txId) - 1);
+    ack.bankOnly = bankOnly;
     return xQueueSend(workerAckQueue, &ack, 0) == pdTRUE;
 }
 
@@ -61,7 +63,7 @@ void processWorkerAcks() {
     WorkerAck ack;
     // bounded per pass so a burst cannot stall the coin loop
     for (int n = 0; n < WORKER_ACK_QUEUE_LEN && xQueueReceive(workerAckQueue, &ack, 0) == pdTRUE; n++) {
-        if (acknowledgePhonePayment(String(ack.deviceId), String(ack.txId)) == PhonePaymentAck::Settled) {
+        if (acknowledgePhonePayment(String(ack.deviceId), String(ack.txId), ack.bankOnly) == PhonePaymentAck::Settled) {
             Serial.printf("[AUTH WORKER] Durable phone ACK accepted for tx_id='%s' (device: %s)\n", ack.txId,
                           ack.deviceId);
         }
@@ -185,9 +187,10 @@ void authWorkerTask(void* pvParameters) {
                                     if (a.hasSig && a.hasTs) {
                                         String ackSig = String(a.sig.c_str());
                                         String ackTs = String(a.ts.c_str());
-                                        String expectedSig = calculateHMAC("v1:" + currentDevId + ":" + currentTxId +
-                                                                               ":" + currentAmount + ":" + ackTs,
-                                                                           getSharedSecret());
+                                        String ackMessage = "v1:" + currentDevId + ":" + currentTxId + ":" +
+                                                            currentAmount + ":" + ackTs;
+                                        if (a.bankOnly) ackMessage += ":bank";
+                                        String expectedSig = calculateHMAC(ackMessage, getSharedSecret());
                                         if (signatureMatches(ackSig, expectedSig)) {
                                             ackValid = true;
                                         } else {
@@ -197,7 +200,7 @@ void authWorkerTask(void* pvParameters) {
                                     } else {
                                         // Unsigned: only before the box has a shared secret. Whatever answers at the
                                         // phone's address must not be able to clear a paid coin with a plain "OK".
-                                        ackValid = getSharedSecret().length() == 0;
+                                        ackValid = !a.bankOnly && getSharedSecret().length() == 0;
                                     }
                                 } else {
                                     Serial.printf(
@@ -210,7 +213,7 @@ void authWorkerTask(void* pvParameters) {
 
                             if (ackValid) {
                                 delivered = true;
-                                if (!postWorkerAck(currentDevId, currentTxId)) {
+                                if (!postWorkerAck(currentDevId, currentTxId, a.bankOnly)) {
                                     Serial.printf(
                                         "[AUTH WORKER] ACK for tx_id='%s' not queued; the box will offer it again.\n",
                                         currentTxId.c_str());

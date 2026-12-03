@@ -291,15 +291,17 @@ class KioskHttpServer(
 
                     val ackResp = if (targetDev.isNotBlank()) {
                         val ackNow = System.currentTimeMillis()
-                        val ackPayload = "v1:$targetDev:$txId:$amountPulses:$ackNow"
+                        val bankOnly = result == PaymentResult.BANK_ONLY
+                        val ackPayload = "v1:$targetDev:$txId:$amountPulses:$ackNow" + if (bankOnly) ":bank" else ""
                         val ackSig = KioskSecurity.calculateHmac(ackPayload, secretKey)
-                        "OK:tx_id=$txId:device_id=$targetDev:amount=$amountPulses:ts=$ackNow:v_sig=$ackSig"
+                        val prefix = if (bankOnly) "BANK_ONLY" else "OK"
+                        "$prefix:tx_id=$txId:device_id=$targetDev:amount=$amountPulses:ts=$ackNow:v_sig=$ackSig"
                     } else {
                         "OK"
                     }
 
                     when (result) {
-                        PaymentResult.APPLIED -> {
+                        PaymentResult.APPLIED, PaymentResult.BANK_ONLY -> {
                             createResponse(Response.Status.OK, "text/plain", ackResp)
                         }
                         PaymentResult.ALREADY_APPLIED -> {

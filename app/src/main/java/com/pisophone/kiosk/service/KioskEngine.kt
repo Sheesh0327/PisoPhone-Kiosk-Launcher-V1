@@ -65,6 +65,7 @@ class KioskEngine(
 
     /** Signs a player out once the phone has been left with its screen off (see [AccountIdleTimer]). */
     private val idleTimer = AccountIdleTimer()
+    private val signingOut = stateManager.signingOut
 
     private val coinEventRepo: CoinEventRepository = CoinEventRepository(
         AppDatabase.getDatabase(context).coinEventDao(),
@@ -75,7 +76,9 @@ class KioskEngine(
         // A phone in lockdown (its slot expired or unpaired) takes no coin: it would credit it, tell the box it is done, and the
         // lockdown would wipe the time a moment later. Refused, the box keeps the coin queued and it ends up in the orphan list.
         isEligible = {
-            !stateManager.isSlotExpired.value && !com.pisophone.kiosk.security.KioskActivationManager.isSlotLockedDown(context)
+            !signingOut.get() &&
+                !stateManager.isSlotExpired.value &&
+                !com.pisophone.kiosk.security.KioskActivationManager.isSlotLockedDown(context)
         },
         onPaymentApplied = { txId, seconds, amount, snapshot ->
             // Explicit admin flag (tx id prefix) instead of guessing from the amount.
@@ -503,7 +506,6 @@ class KioskEngine(
     // ------------------------------------------------------------------------
 
     private val accountBusy = AtomicBoolean(false)
-    private val signingOut = AtomicBoolean(false)
     private var signedOutAnswers = 0
 
     private fun bindAccounts() {
@@ -553,7 +555,7 @@ class KioskEngine(
                 stateManager.signedInAccount.value.isNotBlank() -> Esp32AccountRequests.Reply(false, "ALREADY_SIGNED_IN")
                 // Anonymous (coin) time is never merged into an account: finish it first.
                 SessionRules.isUnlocked(stateManager.appState.value) -> Esp32AccountRequests.Reply(false, "SESSION_ACTIVE")
-                !accountBusy.compareAndSet(false, true) -> Esp32AccountRequests.Reply(false, "TOO_FAST")
+                signingOut.get() || !accountBusy.compareAndSet(false, true) -> Esp32AccountRequests.Reply(false, "TOO_FAST")
                 else -> try {
                     runScan(card)
                 } finally {
@@ -567,7 +569,7 @@ class KioskEngine(
     private fun runScan(card: String): Esp32AccountRequests.Reply {
         val reply = esp32Manager.accountCall(Esp32AccountRequests.OP_SCAN, card = card)
         if (!reply.success) return reply
-        if (!startAccountSession(reply.id, reply.name, reply.balanceSec)) {
+        if (!startAccountSession(reply.id, reply.name, reply.balanceSec, reply.coinSession)) {
             // Could not start the session here: give the time straight back so nothing is lost.
             esp32Manager.accountCall(Esp32AccountRequests.OP_SIGNOUT, id = reply.id, secondsLeft = reply.balanceSec)
             return Esp32AccountRequests.Reply(false, "INTERNAL")
@@ -580,14 +582,12 @@ class KioskEngine(
      * sign-in, saved to the database), and the phone only starts reporting for this player AFTER it: reporting first
      * would tell the box "0 seconds left" and wipe the balance.
      */
-    private fun startAccountSession(id: Int, name: String, balanceSec: Int): Boolean {
-        if (balanceSec > 0) {
-            val txId = "$ACCOUNT_TX_PREFIX$id-${System.currentTimeMillis()}"
-            val result = creditPayment(txId, balanceSec, 0.0)
-            if (result != PaymentResult.APPLIED && result != PaymentResult.ALREADY_APPLIED) {
-                Log.w(TAG, "Could not start the session for card $id: $result")
-                return false
-            }
+    private fun startAccountSession(id: Int, name: String, balanceSec: Int, coinSession: String): Boolean {
+        val txId = "$ACCOUNT_TX_PREFIX$id-${coinSession.ifEmpty { System.currentTimeMillis().toString() }}"
+        val result = paymentRepo.creditPaymentBlocking(txId, balanceSec, 0.0, startCardSession = "$id:$coinSession")
+        if (result != PaymentResult.APPLIED && result != PaymentResult.ALREADY_APPLIED) {
+            Log.w(TAG, "Could not start the session for card $id: $result")
+            return false
         }
         signedOutAnswers = 0
         stateManager.signedInName.value = name
@@ -625,16 +625,17 @@ class KioskEngine(
         if (id == null || !signingOut.compareAndSet(false, true)) return
         scope.launch(Dispatchers.IO) {
             try {
-                val remaining = stateManager.sessionTimeRemaining.value
+                val previousState = stateManager.appState.value
+                val (remaining, resetState) = paymentRepo.expireSession()
                 stateManager.signedInAccount.value = ""
                 stateManager.signedInName.value = ""
                 stateManager.saveState()
+                serverCoordinator.lockAndResetSession(resetState, previousState)
                 if (notifyBox) {
                     val reply = esp32Manager.accountCall(Esp32AccountRequests.OP_SIGNOUT, id = id, secondsLeft = remaining)
                     if (!reply.success) Log.w(TAG, "Sign-out of card $id not confirmed by the box: ${reply.error}")
                 }
                 DiagnosticsLog.add("ACCOUNT", "signed out: card $id ($reason, ${remaining}s banked)")
-                serverCoordinator.lockAndResetSession()
             } catch (e: Exception) {
                 Log.e(TAG, "Sign-out failed: ${e.message}", e)
             } finally {
@@ -649,11 +650,11 @@ class KioskEngine(
             signedOutAnswers = 0
             return
         }
-        if (account.isNotBlank()) {
+        if (account == stateManager.signedInAccount.value) {
             signedOutAnswers = 0
             return
         }
-        // One empty answer can be a reply that was already on its way before this player signed in.
+        // One mismatch can be a reply that was already on its way before this player signed in.
         if (++signedOutAnswers >= ACCOUNT_SIGNED_OUT_CONFIRMATIONS) {
             accountSignOut(notifyBox = false, reason = "signed out by the box")
         }

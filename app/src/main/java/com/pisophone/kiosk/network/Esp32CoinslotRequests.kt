@@ -13,6 +13,7 @@ object Esp32CoinslotRequests {
     const val ACTION_ARM = "arm"
     const val ACTION_UNARM = "unarm"
     const val ACTION_ACK = "ack"
+    const val ACTION_BANK = "bank"
     const val ACTION_STATUS = "status"
 
     /**

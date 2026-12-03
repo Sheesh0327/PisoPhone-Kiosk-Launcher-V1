@@ -6,6 +6,7 @@
 #include "Diagnostics.h"
 #if PISO_HAS_PHONES
 #include "PhoneProfileStore.h"
+#include "WebServerAccounts.h"
 #include "PaymentQueueManager.h"
 #include "CoinSlotManager.h"
 #include "DeviceManager.h"
@@ -24,6 +25,8 @@
 #endif
 
 #if PISO_HAS_PHONES
+static_assert(sizeof(AuthRequest::params) == pushparams::kParamsBytes, "Keep the push length check and buffer in sync");
+
 void sendAddTime(int minutes, String targetIp, String txId) {
     if (androidIps.length() == 0 && targetIp == "ALL") return;
     bool sent = false;
@@ -104,7 +107,7 @@ void triggerUniversalCoinEvent(int pulses, const String& targetDeviceId) {
     int addedMinutes = addedSeconds / 60;
 
     unsigned long long ts = (unsigned long long)getCurrentMasterTimeMs();
-    String txId = generateTxId("tx-");
+    String txId = generateTxId("tx-") + phonePaymentSessionSuffix(targetDev);
 
     // Queue the payment first, then revenue, then the LED (CoinRecordOrder.h).
     bool retained = recordCoinInOrder(

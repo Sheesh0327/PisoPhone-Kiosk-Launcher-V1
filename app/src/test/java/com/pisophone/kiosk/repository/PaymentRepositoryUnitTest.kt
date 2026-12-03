@@ -7,6 +7,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.pisophone.kiosk.db.AppDatabase
 import com.pisophone.kiosk.db.PaidSessionState
 import com.pisophone.kiosk.service.KioskStateManager
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -74,6 +75,62 @@ class PaymentRepositoryUnitTest {
         assertNotNull("Session state must be saved", sessionState)
         assertTrue("Session time remaining must be > 0", (sessionState?.sessionTimeRemaining ?: 0) > 0)
         assertEquals("Revision must be 1 on first credit", 1L, sessionState?.revision)
+    }
+
+    @Test
+    fun testLateCardCoinBanksInsteadOfExtendingReplacementSession() = runBlocking {
+        val repository = PaymentRepository(db)
+        assertEquals(PaymentResult.APPLIED, repository.creditPayment("acct-a", 300, 0.0, startCardSession = "1:000000000001"))
+        val credited = "tx-b1-1-00000000-s000000000001"
+        assertEquals(PaymentResult.APPLIED, repository.creditPayment(credited, 60, 1.0))
+        val (savedRemaining, _) = repository.expireSession()
+        assertTrue(savedRemaining in 355..360)
+        assertEquals(PaymentResult.APPLIED, repository.creditPayment("acct-b", 120, 0.0, startCardSession = "2:000000000002"))
+        val deadline = repository.getSessionState()?.sessionExpiryDeadlineMs
+
+        val restarted = PaymentRepository(db)
+        val delayed = "tx-b1-2-00000000-s000000000001"
+        assertEquals(PaymentResult.BANK_ONLY, restarted.creditPayment(delayed, 60, 1.0))
+        assertEquals(PaymentResult.ALREADY_APPLIED, restarted.creditPayment(credited, 60, 1.0))
+        assertEquals(PaymentResult.BANK_ONLY, restarted.creditPayment(delayed, 60, 1.0))
+        assertEquals(null, db.paymentDao().getReceiptByTxId(delayed))
+        assertEquals(deadline, restarted.getSessionState()?.sessionExpiryDeadlineMs)
+        assertEquals("2", restarted.restoreSessionState().cardId)
+    }
+
+    @Test
+    fun testSignOutSerializesWithCoinDelivery() = runBlocking {
+        val repository = PaymentRepository(db)
+        assertEquals(PaymentResult.APPLIED, repository.creditPayment("acct-a", 300, 0.0, startCardSession = "1:000000000001"))
+        val coin = "tx-b1-1-00000000-s000000000001"
+        val delivery = async { repository.creditPayment(coin, 60, 1.0) }
+        val signOut = async { repository.expireSession() }
+        val closingBalance = signOut.await().remainingSeconds
+        when (val result = delivery.await()) {
+            PaymentResult.APPLIED -> assertTrue(closingBalance in 355..360)
+            PaymentResult.BANK_ONLY -> assertTrue(closingBalance in 295..300)
+            else -> throw AssertionError("Unexpected payment result: $result")
+        }
+        assertEquals(0, repository.getSessionState()?.sessionTimeRemaining)
+        assertEquals(PaymentResult.APPLIED, repository.creditPayment("acct-a-again", 60, 0.0, startCardSession = "1:000000000002"))
+        // The same card signed in again still has a different session.
+        val delayed = "tx-b1-2-00000000-s000000000001"
+        assertEquals(PaymentResult.BANK_ONLY, repository.creditPayment(delayed, 60, 1.0))
+        assertEquals(60, repository.getSessionState()?.sessionTimeRemaining)
+    }
+
+    @Test
+    fun testAnonymousCoinWaitsUntilCardSessionCloses() = runBlocking {
+        val repository = PaymentRepository(db)
+        val coin = "tx-b1-1-00000000-s000000000000"
+        assertEquals(PaymentResult.APPLIED, repository.creditPayment("acct-a", 0, 0.0, startCardSession = "1:000000000001"))
+        assertEquals("1", repository.restoreSessionState().cardId)
+        assertEquals(PaymentResult.NOT_ELIGIBLE, repository.creditPayment(coin, 60, 1.0))
+        repository.expireSession()
+        assertEquals(PaymentResult.APPLIED, repository.creditPayment(coin, 60, 1.0))
+        assertEquals(PaymentResult.ALREADY_APPLIED, repository.creditPayment(coin, 60, 1.0))
+        assertEquals(PaymentResult.NOT_ELIGIBLE, repository.creditPayment("acct-b", 60, 0.0, startCardSession = "2:000000000002"))
+        assertEquals("", repository.restoreSessionState().cardId)
     }
 
     @Test
@@ -179,7 +236,7 @@ class PaymentRepositoryUnitTest {
         val initial = repository.adjustSessionTime(1200)
         assertEquals(1L, initial.revision)
 
-        val expired = repository.expireSession()
+        val expired = repository.expireSession().state
         assertEquals(0, expired.sessionTimeRemaining)
         assertEquals(0L, expired.sessionExpiryDeadlineMs)
         assertEquals(2L, expired.revision)
@@ -452,7 +509,7 @@ class PaymentRepositoryUnitTest {
         val bypassed = repository.adjustSessionTime(900)
         assertTrue("Bypass must keep the larger paid balance", bypassed.sessionTimeRemaining >= 3590)
 
-        val emptyRepoState = repository.expireSession()
+        val emptyRepoState = repository.expireSession().state
         assertEquals(0, emptyRepoState.sessionTimeRemaining)
         val fromZero = repository.adjustSessionTime(900)
         assertEquals("Bypass from zero grants the requested duration", 900, fromZero.sessionTimeRemaining)

@@ -111,7 +111,7 @@ struct AuthRequest {
     int port;
     char actionPath[48];
     char challengePath[48];
-    char params[256];
+    char params[384];
     int timeoutMs;
 };
 #endif

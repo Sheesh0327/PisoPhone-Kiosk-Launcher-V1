@@ -20,6 +20,7 @@
 static const char* ACCOUNTS_FILE = "/accounts.bin";
 static const char* ACCOUNTS_TMP = "/accounts.tmp";
 static const char* ACCOUNTS_BAK = "/accounts.bak";
+static const char* SESSIONS_NAMESPACE = "acct_sessions";
 static const uint32_t SAVE_INTERVAL_MS = 30000UL;
 static const uint32_t PRUNE_INTERVAL_MS = 3600000UL;
 
@@ -33,6 +34,33 @@ static bool fsMounted = false;
 static uint32_t saveFailures = 0;
 static uint32_t consecutiveFailures = 0;
 static uint32_t savesOk = 0;
+static uint64_t slotSessions[MAX_SUPPORTED_SLOTS + 1];
+
+static void sessionKey(char (&key)[9], uint8_t slot) {
+    snprintf(key, sizeof(key), "slot_%u", (unsigned)slot);
+}
+
+bool accountsSaveSession(uint8_t slot, uint16_t cardId, uint64_t nonce) {
+    if (slot == 0 || slot > MAX_SUPPORTED_SLOTS || cardId == 0 || nonce == 0 || nonce > ACCOUNT_SESSION_NONCE_MASK) {
+        return false;
+    }
+    Preferences store;
+    char key[9];
+    sessionKey(key, slot);
+    uint64_t binding = ((uint64_t)cardId << 48) | nonce;
+    if (!store.begin(SESSIONS_NAMESPACE, false)) return false;
+    bool saved = store.putULong64(key, binding) == sizeof(binding);
+    store.end();
+    if (saved) slotSessions[slot] = binding;
+    return saved;
+}
+
+uint64_t accountsSession(const accounts::Account& account) {
+    uint8_t slot = account.signedInSlot;
+    if (slot == 0 || slot > MAX_SUPPORTED_SLOTS) return 0;
+    uint64_t binding = slotSessions[slot];
+    return (binding >> 48) == account.id ? binding & ACCOUNT_SESSION_NONCE_MASK : 0;
+}
 
 bool accountsReady() {
     return table != nullptr;
@@ -219,6 +247,16 @@ void accountsBegin() {
     // Anything but a clean main file means the last save was cut short: write a fresh, complete set.
     if (loaded && loadedFrom != 0) dirty = true;
     verifiedTemporary = loadedFrom == 1;
+
+    Preferences sessions;
+    if (sessions.begin(SESSIONS_NAMESPACE, true)) {
+        for (uint8_t slot = 1; slot <= MAX_SUPPORTED_SLOTS; ++slot) {
+            char key[9];
+            sessionKey(key, slot);
+            slotSessions[slot] = sessions.getULong64(key, 0);
+        }
+        sessions.end();
+    }
 }
 
 void accountsCommit(bool urgent) {

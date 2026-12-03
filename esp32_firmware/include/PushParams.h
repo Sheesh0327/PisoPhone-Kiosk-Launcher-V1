@@ -3,7 +3,7 @@
 
 // Pure (no Arduino types) size rules for what the box sends to and reads from a phone (host_tests/push_params_test.cpp).
 //
-// A push to a phone keeps its parameters in a fixed buffer (AuthRequest::params, 256 bytes). A longer text used to be cut by
+// A push to a phone keeps its parameters in a fixed buffer (AuthRequest::params). A longer text used to be cut by
 // strncpy without a word, so the phone received a different message than the box meant (a cut signature is refused, a cut amount
 // is wrong). Now a text that does not fit is refused and logged. A phone's ACK frame is read into a 512-byte JSON document; the
 // largest legal one (96-char device id, 63-char tx id, 64-hex signature, a 20-digit time, an amount) needs more than the 256 bytes it
@@ -12,7 +12,7 @@
 
 namespace pushparams {
 
-static const size_t kParamsBytes = 256; // sizeof(AuthRequest::params), including the terminating zero
+static const size_t kParamsBytes = 384; // fits the longest signed coin push, including the terminating zero
 static const size_t kAckDocBytes = 512;
 
 inline bool paramsFit(size_t length) {
