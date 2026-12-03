@@ -34,8 +34,7 @@ interface Esp32ConnectionDelegate {
 
     /**
      * Credits a coin reported by the ESP32. The returned [PaymentResult] decides whether the
-     * transaction is acknowledged to the ESP32: only APPLIED / ALREADY_APPLIED are acked, so the
-     * ESP32 keeps the coin queued (and retries) when crediting failed.
+     * transaction is acknowledged as applied, sent back to the box for banking, or kept queued for retry.
      */
     fun onCoinMessageReceived(seconds: Int, amount: Double, txId: String?): PaymentResult
     fun onArmFailed(failure: Esp32Responses.ArmFailure)
@@ -228,12 +227,7 @@ class Esp32ConnectionManager(
                         val myName = KioskSecurity.getDeviceAlias(context).takeIf { it.isNotBlank() } ?: "PisoPhone Terminal"
                         val encodedName = java.net.URLEncoder.encode(myName, "UTF-8")
                         val cleanIp = if (currentIp == "127.0.0.1" || currentIp.isBlank()) "" else currentIp
-                        val account = delegate.getSignedInAccount()
-                        val accountReport = if (account == null) {
-                            ""
-                        } else {
-                            Esp32AccountRequests.heartbeatReport(deviceId, delegate.getSecretKey(), account, delegate.getSessionTimeRemaining(), ts)
-                        }
+                        val accountReport = accountHeartbeatReport(deviceId, ts)
 
                         val req = Request.Builder()
                             .url("http://$host:$esp32Port/heartbeat?device_id=$deviceId&ip=$cleanIp&name=$encodedName&time=${delegate.getSessionTimeRemaining()}&state=${delegate.getAppState()}&battery=$curBat&charging=${if (isChg) 1 else 0}&ts=$ts&sig=$sig$accountReport&restarts=${com.pisophone.kiosk.util.CrashLoop.restartsLast24h(context)}&source=app&app=1&client=pisophone_app")
@@ -280,6 +274,14 @@ class Esp32ConnectionManager(
                 delay(4000)
             }
         }
+    }
+
+    private fun accountHeartbeatReport(deviceId: String, ts: String): String {
+        val account = delegate.getSignedInAccount() ?: return ""
+        val remaining = delegate.getSessionTimeRemaining()
+        // Sign-out can reset the timer while a heartbeat is being assembled.
+        if (account != delegate.getSignedInAccount()) return ""
+        return Esp32AccountRequests.heartbeatReport(deviceId, delegate.getSecretKey(), account, remaining, ts)
     }
 
     /**
@@ -673,20 +675,20 @@ class Esp32ConnectionManager(
             Log.e(TAG, "Coin credit threw for txId=$txId: ${e.message}", e)
             PaymentResult.FAILED
         }
-        if (result == PaymentResult.APPLIED || result == PaymentResult.ALREADY_APPLIED) {
-            sendTxAck(ipHost, deviceId, txId)
+        if (result == PaymentResult.APPLIED || result == PaymentResult.ALREADY_APPLIED || result == PaymentResult.BANK_ONLY) {
+            sendTxAck(ipHost, deviceId, txId, bankOnly = result == PaymentResult.BANK_ONLY)
         } else {
             Log.w(TAG, "Coin txId=$txId not credited ($result); withholding ACK so ESP32 retries")
             processedTxIds.remove(txId)
         }
     }
 
-    private fun sendTxAck(ipHost: String, deviceId: String, txId: String) {
+    private fun sendTxAck(ipHost: String, deviceId: String, txId: String, bankOnly: Boolean) {
         scope.launch(Dispatchers.IO) {
             try {
                 val ackUrl = Esp32CoinslotRequests.signedUrl(
                     host = ipHost,
-                    action = Esp32CoinslotRequests.ACTION_ACK,
+                    action = if (bankOnly) Esp32CoinslotRequests.ACTION_BANK else Esp32CoinslotRequests.ACTION_ACK,
                     deviceId = deviceId,
                     secret = delegate.getSecretKey(),
                     txId = txId,

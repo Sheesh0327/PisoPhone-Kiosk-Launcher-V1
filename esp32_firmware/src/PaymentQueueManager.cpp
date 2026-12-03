@@ -450,7 +450,7 @@ bool paymentQueueMayReferenceCard(uint32_t cardId) {
     return referenced;
 }
 
-PhonePaymentAck acknowledgePhonePayment(const String& deviceId, const String& txId) {
+PhonePaymentAck acknowledgePhonePayment(const String& deviceId, const String& txId, bool bankOnly) {
     if (deviceId.length() == 0 || txId.length() == 0) return PhonePaymentAck::NoMatch;
     if (!isPaymentQueueRestored()) return PhonePaymentAck::Retry;
 
@@ -470,10 +470,11 @@ PhonePaymentAck acknowledgePhonePayment(const String& deviceId, const String& tx
     }
     unlockQueue();
     if (slot < 0) return PhonePaymentAck::NoMatch;
+    if (bankOnly && rec.paymentCard() == 0) return PhonePaymentAck::Retry;
     PhonePaymentAck ack = settlePhonePayment(
         rec, persisted,
-        [slot](uint16_t cardId, const char* id, int seconds) {
-            return savePhonePaymentCredit(slot, cardId, id, seconds);
+        [slot, bankOnly](uint16_t cardId, const char* id, int seconds) {
+            return savePhonePaymentCredit(slot, cardId, id, seconds, bankOnly);
         },
         [&] { return acknowledgeMatchingPayment(txId, &deviceId, 1); });
     if (ack == PhonePaymentAck::Settled && !rec.hasCardAttribution()) {

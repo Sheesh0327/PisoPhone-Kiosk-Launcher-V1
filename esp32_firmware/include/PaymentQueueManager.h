@@ -23,7 +23,7 @@ bool canPerformRebootOrOta();
 // pulses that arrived while no session owned the slot: written to the orphan ledger so the operator can see them
 void recordIdleCoin(int pulses);
 #if PISO_HAS_PHONES
-PhonePaymentAck acknowledgePhonePayment(const String& deviceId, const String& txId);
+PhonePaymentAck acknowledgePhonePayment(const String& deviceId, const String& txId, bool bankOnly = false);
 bool paymentQueueMayReferenceCard(uint32_t cardId);
 int getPendingPhonePaymentsJson(const String& deviceId, String& outJsonArray);
 void dispatchPendingControllerPayments(const String& sessionId);

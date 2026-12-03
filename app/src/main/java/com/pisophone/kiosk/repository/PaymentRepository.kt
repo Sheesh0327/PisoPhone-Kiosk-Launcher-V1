@@ -11,6 +11,27 @@ import com.pisophone.kiosk.db.PaymentReceipt
 import com.pisophone.kiosk.security.KioskSecurity
 import com.pisophone.kiosk.util.blockingIo
 
+private val COIN_SESSION = Regex("^tx-b[0-9a-f]+-[0-9a-f]+-[0-9a-f]{8}-s([0-9a-f]{12})$")
+private const val ANONYMOUS_COIN_SESSION = "000000000000"
+
+private fun PaymentReceipt.matchesCredit(seconds: Int, amount: Double): Boolean {
+    val isLegacyAmount = Math.abs(this.amount) < 0.0001
+    // Receipts migrated from the original audit log can have an unknown amount or both values missing.
+    return (secondsCredited == 0 && isLegacyAmount) ||
+        (secondsCredited == seconds && (isLegacyAmount || Math.abs(this.amount - amount) < 0.0001))
+}
+
+private fun coinSessionRefusal(txId: String, amount: Double, readActiveSession: () -> String): PaymentResult? {
+    if (amount <= 0) return null
+    val owner = COIN_SESSION.matchEntire(txId)?.groupValues?.get(1) ?: return null
+    val active = readActiveSession()
+    return when {
+        owner == ANONYMOUS_COIN_SESSION -> if (active.isNotEmpty()) PaymentResult.NOT_ELIGIBLE else null
+        owner != active.substringAfter(':') -> PaymentResult.BANK_ONLY
+        else -> null
+    }
+}
+
 /**
  * Immutable snapshot of active paid session state.
  */
@@ -28,6 +49,7 @@ data class RestoredSessionState(
     val deadlineMs: Long,
     val isReboot: Boolean,
     val revision: Long = 0L,
+    val cardId: String? = null,
 )
 
 /**
@@ -37,6 +59,8 @@ data class ExpiryResult(
     val didExpire: Boolean,
     val sessionState: PaidSessionState,
 )
+
+data class ClosedSession(val remainingSeconds: Int, val state: PaidSessionState)
 
 /**
  * Repository acting as the single payment-processing and session-balance authority.
@@ -53,6 +77,7 @@ class PaymentRepository(
         const val PREFS_NAME = "kiosk_persistent_state"
         const val KEY_BOOT_COUNT = "BOOT_COUNT"
         const val KEY_PENDING_TX = "pending_transaction_in_flight"
+        private const val KEY_CARD_SESSION = "active_card_session"
 
         /**
          * Device-protected (Direct Boot) storage for boot bookkeeping. Unlike the encrypted
@@ -89,18 +114,20 @@ class PaymentRepository(
      * time starts when the customer finishes paying ([startHeldClock]), so the minutes spent putting in more coins are not
      * taken from the minutes paid for. Time that is already running is simply extended.
      */
-    suspend fun creditPayment(txId: String, seconds: Int, amount: Double, holdClock: Boolean = false): PaymentResult {
+    suspend fun creditPayment(
+        txId: String,
+        seconds: Int,
+        amount: Double,
+        holdClock: Boolean = false,
+        startCardSession: String? = null,
+    ): PaymentResult {
         var committedSnapshot: SessionSnapshot? = null
 
         val result = try {
             db.withTransaction {
                 val existing = paymentDao.getReceiptByTxId(txId)
                 if (existing != null) {
-                    val isLegacyPlaceholder = existing.secondsCredited == 0 && Math.abs(existing.amount - 0.0) < 0.0001
-                    val isIdentical = (existing.secondsCredited == seconds && Math.abs(existing.amount - amount) < 0.0001) ||
-                        (existing.secondsCredited == seconds && Math.abs(existing.amount - 0.0) < 0.0001) ||
-                        isLegacyPlaceholder
-                    if (isIdentical) {
+                    if (existing.matchesCredit(seconds, amount)) {
                         return@withTransaction PaymentResult.ALREADY_APPLIED
                     } else {
                         Log.w(
@@ -110,6 +137,10 @@ class PaymentRepository(
                         return@withTransaction PaymentResult.CONFLICT
                     }
                 }
+
+                // Read the active card in the same transaction as the timer update and receipt.
+                coinSessionRefusal(txId, amount) { paymentDao.getMetadata(KEY_CARD_SESSION).orEmpty() }
+                    ?.let { return@withTransaction it }
 
                 if (!isEligible()) {
                     Log.w(TAG, "Payment rejected for $txId: Device/slot is not currently eligible.")
@@ -121,6 +152,12 @@ class PaymentRepository(
                 val currentDeadline = currentState?.sessionExpiryDeadlineMs ?: 0L
                 val running = currentDeadline > nowMonotonic
                 val heldSeconds = heldSeconds(currentState)
+                if (startCardSession != null) {
+                    // A coin may have arrived while the scan request was in flight.
+                    if (running || heldSeconds > 0) return@withTransaction PaymentResult.NOT_ELIGIBLE
+                    paymentDao.setMetadata(AppMetadata(KEY_CARD_SESSION, startCardSession))
+                    if (seconds == 0) return@withTransaction PaymentResult.APPLIED
+                }
                 val newDeadline: Long
                 val newSessionTime: Int
                 if (holdClock && !running) {
@@ -163,9 +200,7 @@ class PaymentRepository(
             PaymentResult.FAILED
         }
 
-        if (result == PaymentResult.APPLIED) {
-            notifyApplied(txId, seconds, amount, committedSnapshot ?: SessionSnapshot(0L, 0, 0L))
-        }
+        committedSnapshot?.takeIf { result == PaymentResult.APPLIED }?.let { notifyApplied(txId, seconds, amount, it) }
 
         return result
     }
@@ -187,10 +222,15 @@ class PaymentRepository(
         }
     }
 
-    fun creditPaymentBlocking(txId: String, seconds: Int, amount: Double, holdClock: Boolean = false): PaymentResult =
-        blockingIo {
-            creditPayment(txId, seconds, amount, holdClock)
-        }
+    fun creditPaymentBlocking(
+        txId: String,
+        seconds: Int,
+        amount: Double,
+        holdClock: Boolean = false,
+        startCardSession: String? = null,
+    ): PaymentResult = blockingIo {
+        creditPayment(txId, seconds, amount, holdClock, startCardSession)
+    }
 
     /** Time that is paid for but whose clock has not started (no deadline yet). */
     private fun heldSeconds(state: PaidSessionState?): Int =
@@ -303,12 +343,17 @@ class PaymentRepository(
 
     /**
      * Unconditionally terminates the active paid session by committing 0 remaining time and deadline in Room.
-     * Reserved for explicit administrative actions.
+     * Returns the time that was still on the clock so a card sign-out can report it to the box.
      */
-    suspend fun expireSession(): PaidSessionState {
-        val newState = db.withTransaction {
+    suspend fun expireSession(): ClosedSession {
+        val (remaining, newState) = db.withTransaction {
             val currentState = paymentDao.getSessionState()
             val nowMonotonic = SystemClock.elapsedRealtime()
+            val remaining = if (currentState != null && currentState.sessionExpiryDeadlineMs > 0L) {
+                ((currentState.sessionExpiryDeadlineMs - nowMonotonic) / 1000L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            } else {
+                heldSeconds(currentState)
+            }
             val newRevision = (currentState?.revision ?: 0L) + 1L
             val state = PaidSessionState(
                 id = 1,
@@ -318,14 +363,15 @@ class PaymentRepository(
                 revision = newRevision,
             )
             paymentDao.updateSessionState(state)
-            state
+            paymentDao.setMetadata(AppMetadata(KEY_CARD_SESSION, ""))
+            remaining to state
         }
         onSessionStateChanged?.invoke(SessionSnapshot(0L, 0, newState.revision))
-        return newState
+        return ClosedSession(remaining, newState)
     }
 
     fun expireSessionBlocking(): PaidSessionState = blockingIo {
-        expireSession()
+        expireSession().state
     }
 
     /**
@@ -360,6 +406,7 @@ class PaymentRepository(
                     revision = newRevision,
                 )
                 paymentDao.updateSessionState(clearedState)
+                paymentDao.setMetadata(AppMetadata(KEY_CARD_SESSION, ""))
                 clearedState
             } else {
                 currentState
@@ -523,13 +570,13 @@ class PaymentRepository(
             false
         }
 
-        val (snapshot, isReboot) = db.withTransaction {
+        val (snapshot, isReboot, cardId) = db.withTransaction {
             val nowMonotonic = SystemClock.elapsedRealtime()
             recoverUncommittedTransactions(nowMonotonic)
 
             val paidState = paymentDao.getSessionState()
             if (paidState == null) {
-                return@withTransaction Pair(SessionSnapshot(0L, 0, 0L), false)
+                return@withTransaction Triple(SessionSnapshot(0L, 0, 0L), false, paymentDao.getMetadata(KEY_CARD_SESSION))
             }
 
             val savedDeadline = paidState.sessionExpiryDeadlineMs
@@ -585,11 +632,24 @@ class PaymentRepository(
                 effectiveDeadline = 0L
             }
 
-            Pair(SessionSnapshot(effectiveDeadline, effectiveRemainingSec, updatedRevision), rebootDetected)
+            if (savedDeadline > 0L && effectiveRemainingSec == 0 && effectiveDeadline == 0L) {
+                paymentDao.setMetadata(AppMetadata(KEY_CARD_SESSION, ""))
+            }
+            Triple(
+                SessionSnapshot(effectiveDeadline, effectiveRemainingSec, updatedRevision),
+                rebootDetected,
+                paymentDao.getMetadata(KEY_CARD_SESSION),
+            )
         }
 
         onSessionStateChanged?.invoke(snapshot)
-        RestoredSessionState(snapshot.remainingSeconds, snapshot.deadlineMs, isReboot, snapshot.revision)
+        RestoredSessionState(
+            snapshot.remainingSeconds,
+            snapshot.deadlineMs,
+            isReboot,
+            snapshot.revision,
+            cardId?.substringBefore(':'),
+        )
     }
 
     fun getSessionState(): PaidSessionState? = paymentDao.getSessionState()

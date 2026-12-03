@@ -40,7 +40,7 @@ class KioskEsp32Coordinator(
     override fun getSessionTimeRemaining(): Int = stateManager.sessionTimeRemaining.value
     override fun getRealTimeBatteryInfo(): Pair<Int, Boolean> = getRealTimeBatteryInfo.invoke()
     override fun getStoredEsp32Ip(): String? = stateManager.esp32Ip
-    override fun getSignedInAccount(): Int? = stateManager.signedInAccount.value.toIntOrNull()
+    override fun getSignedInAccount(): Int? = stateManager.signedInAccount.value.toIntOrNull()?.takeUnless { stateManager.signingOut.get() }
     override fun onAccountSync(account: String, name: String, balanceSec: Int) = onAccountSynced(account, name)
 
     override fun onEsp32Discovered(ip: String) {
@@ -94,6 +94,9 @@ class KioskEsp32Coordinator(
             }
             PaymentResult.ALREADY_APPLIED -> {
                 Log.d(TAG, "WebSocket coin already applied: txId=$txId")
+            }
+            PaymentResult.BANK_ONLY -> {
+                Log.d(TAG, "Card session ended; asking the box to bank txId=$txId")
             }
             PaymentResult.CONFLICT -> {
                 Log.w(TAG, "WebSocket coin conflict: txId=$txId")

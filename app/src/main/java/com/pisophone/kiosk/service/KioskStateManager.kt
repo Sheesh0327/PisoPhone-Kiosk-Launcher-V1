@@ -46,6 +46,7 @@ class KioskStateManager(private val context: Context) {
 
     /** The card number of the player signed in on this phone (empty when none); persisted so a reboot keeps their session. */
     val signedInAccount = MutableStateFlow("")
+    val signingOut = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** That player's display name (empty until they choose one). */
     val signedInName = MutableStateFlow("")
@@ -187,8 +188,13 @@ class KioskStateManager(private val context: Context) {
         sessionRevision.value = restored.revision
 
         // A signed-in player's time survives a reboot only together with the restored session.
-        signedInAccount.value = if (effectiveRemainingSec > 0) prefs.getString("signed_in_account", "") ?: "" else ""
-        signedInName.value = if (signedInAccount.value.isNotBlank()) prefs.getString("signed_in_name", "") ?: "" else ""
+        val previousCard = prefs.getString("signed_in_account", "").orEmpty()
+        signedInAccount.value = restored.cardId ?: if (effectiveRemainingSec > 0) previousCard else ""
+        signedInName.value = if (signedInAccount.value.isNotBlank() && signedInAccount.value == previousCard) {
+            prefs.getString("signed_in_name", "").orEmpty()
+        } else {
+            ""
+        }
 
         if (effectiveRemainingSec > 0) {
             sessionTimeRemaining.value = effectiveRemainingSec

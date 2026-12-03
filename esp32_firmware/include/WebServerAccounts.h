@@ -28,7 +28,8 @@ void handleApiAccountsDelete();
 void accountsOnHeartbeat(int slotNum, const String& deviceId, const String& tsStr, String& jsonReply);
 
 uint16_t accountCardForPayment(const String& deviceId);
-bool savePhonePaymentCredit(size_t queueSlot, uint16_t cardId, const char* txId, int creditSeconds);
+String phonePaymentSessionSuffix(const String& deviceId);
+bool savePhonePaymentCredit(size_t queueSlot, uint16_t cardId, const char* txId, int creditSeconds, bool bankOnly);
 
 // From loop(): a phone that stopped reporting for 90 s is signed out, balance as last reported.
 void accountsWatchdogLoop();

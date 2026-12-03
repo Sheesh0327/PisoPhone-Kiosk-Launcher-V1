@@ -25,7 +25,10 @@ static const size_t MAX_ACCOUNTS = 600;
 static const uint32_t MAX_ID = 65535;
 static const size_t NAME_LEN = 16;
 static const size_t TX_RING = 64;
-static_assert(PAYMENT_QUEUE_SLOTS <= TX_RING, "Each queue slot needs a persisted credit receipt");
+static_assert(PAYMENT_QUEUE_SLOTS < TX_RING, "Each queue slot needs a persisted credit receipt");
+static const size_t SESSION_SLOTS = TX_RING - PAYMENT_QUEUE_SLOTS - 1;
+static const uint64_t SESSION_TABLE_TAG = 0x5041434353455353ULL; // "PACCSESS"
+static const uint64_t SESSION_NONCE_MASK = 0xFFFFFFFFFFFFULL;
 static const size_t REDEEMED_BYTES = (MAX_ID + 1) / 8;
 
 // Pruning: an account with no time that nobody is using is deleted after this long.
@@ -193,15 +196,32 @@ public:
     }
 
     // One phone at a time: a second slot is refused until the first signs out.
-    Result signIn(uint32_t id, uint8_t slot, uint32_t nowS) {
+    Result signIn(uint32_t id, uint8_t slot, uint32_t nowS, uint64_t nonce = 0) {
         int i = indexOf(id);
         if (i < 0) return Result::NO_SUCH_ACCOUNT;
         Account& a = rows_[i];
         if (slot == 0) return Result::INTERNAL;
         if (a.signedInSlot != 0 && a.signedInSlot != slot) return Result::ALREADY_SIGNED_IN;
+        signOutSlot(slot, nowS);
         a.signedInSlot = slot;
         a.lastActiveS = nowS;
+        if (slot <= SESSION_SLOTS) {
+            if (txRing_[TX_RING - 1] != SESSION_TABLE_TAG) {
+                memset(txRing_ + PAYMENT_QUEUE_SLOTS, 0, SESSION_SLOTS * sizeof(txRing_[0]));
+                txRing_[TX_RING - 1] = SESSION_TABLE_TAG;
+            }
+            txRing_[PAYMENT_QUEUE_SLOTS + slot - 1] = ((uint64_t)id << 48) | (nonce & SESSION_NONCE_MASK);
+        }
         return Result::OK;
+    }
+
+    // The unused tail of the existing transaction fields stores one sign-in nonce per phone slot. Validate the
+    // card number before using it, since snapshots from older firmware used the whole array for receipts.
+    uint64_t cardSession(const Account& a) const {
+        uint8_t slot = a.signedInSlot;
+        if (slot == 0 || slot > SESSION_SLOTS || txRing_[TX_RING - 1] != SESSION_TABLE_TAG) return 0;
+        uint64_t binding = txRing_[PAYMENT_QUEUE_SLOTS + slot - 1];
+        return (binding >> 48) == a.id ? binding & SESSION_NONCE_MASK : 0;
     }
 
     Result signOut(uint32_t id, uint32_t nowS) {
@@ -227,14 +247,18 @@ public:
 
     // A queue slot cannot hold another transaction until this one is erased. Keep its receipt in that slot of the
     // existing on-disk transaction ring so no number of credits in other slots can evict it.
-    Result creditQueuedPayment(size_t queueSlot, uint32_t id, uint32_t sec, const std::string& txId, uint32_t nowS) {
+    Result creditQueuedPayment(size_t queueSlot, uint32_t id, uint32_t sec, const std::string& txId, uint32_t nowS,
+                               bool bankOnly = false) {
         if (queueSlot >= PAYMENT_QUEUE_SLOTS || txId.empty()) return Result::INTERNAL;
         uint64_t hash = txHash("pay:" + txId);
         if (txRing_[queueSlot] == hash) return Result::DUPLICATE_TX;
         int i = indexOf(id);
         if (i < 0) return Result::NO_SUCH_ACCOUNT;
-        txRing_[queueSlot] = hash;
         Account& a = rows_[i];
+        // The signed-in phone can reduce the balance to its remaining time. Time that was never added to its timer
+        // must wait for sign-out. A saved receipt can still complete an interrupted queue erase.
+        if (bankOnly && a.signedInSlot != 0) return Result::ALREADY_SIGNED_IN;
+        txRing_[queueSlot] = hash;
         a.balanceSec = (sec > UINT32_MAX - a.balanceSec) ? UINT32_MAX : a.balanceSec + sec;
         if (sec > 0) a.everFunded = true;
         a.lastActiveS = nowS;

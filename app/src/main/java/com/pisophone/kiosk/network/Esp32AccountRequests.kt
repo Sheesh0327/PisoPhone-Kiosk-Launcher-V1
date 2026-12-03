@@ -29,6 +29,7 @@ object Esp32AccountRequests {
     private const val CARD_PREFIX = "PISO1."
     private const val MAX_CARD_TEXT = 200
     private val NAME = Regex("^[A-Za-z0-9_-]([A-Za-z0-9 _-]{0,14}[A-Za-z0-9_-])?$")
+    private val COIN_SESSION = Regex("^[0-9a-f]{12}$")
 
     /** A display name: 1 to 16 of letters, digits, space, `_` and `-`, not starting or ending with a space. */
     fun isValidName(name: String): Boolean = NAME.matches(name)
@@ -110,6 +111,7 @@ object Esp32AccountRequests {
         val name: String = "",
         val balanceSec: Int = 0,
         val bonusSec: Int = 0,
+        val coinSession: String = "",
     )
 
     fun parseReply(body: String): Reply = try {
@@ -121,6 +123,7 @@ object Esp32AccountRequests {
             name = json.optString("name", ""),
             balanceSec = json.optLong("balance_sec", 0L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
             bonusSec = json.optLong("bonus_sec", 0L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+            coinSession = json.optString("coin_session", "").takeIf { COIN_SESSION.matches(it) }.orEmpty(),
         )
     } catch (_: Exception) {
         Reply(false, "BAD_REPLY")
@@ -141,6 +144,7 @@ object Esp32AccountRequests {
         "SLOT_NOT_PAIRED", "SLOT_EXPIRED" -> "This phone is not active. Ask the attendant."
         "SETUP_REQUIRED" -> "The box is not set up yet."
         "ACCOUNTS_OFF" -> "Accounts are not available on this box."
+        "STORAGE_UNAVAILABLE" -> "The box could not save the card session. Please try again."
         "CLOCK_UNKNOWN" -> "The box is starting up. Try again in a few seconds."
         "NETWORK" -> "Cannot reach the box."
         else -> "Something went wrong ($error)."

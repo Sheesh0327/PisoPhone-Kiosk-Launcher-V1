@@ -21,8 +21,17 @@
 #include "WebServerModule.h"
 
 #include <WebServer.h>
+#include <esp_system.h>
 
 using accounts::Result;
+
+static_assert(MAX_SUPPORTED_SLOTS <= accounts::SESSION_SLOTS, "Every phone slot needs a sign-in nonce");
+
+static String coinSessionToken(uint64_t nonce) {
+    char token[13];
+    snprintf(token, sizeof(token), "%012llx", (unsigned long long)nonce);
+    return String(token);
+}
 
 static const uint32_t SILENT_PHONE_MS = 90000UL;
 
@@ -72,7 +81,8 @@ static int httpCodeFor(Result r) {
 }
 
 // `bonusSec` is the starter time just given by this call (0 when none).
-static void answer(int code, bool ok, const char* error, const accounts::Account* a, uint32_t bonusSec = 0) {
+static void answer(int code, bool ok, const char* error, const accounts::Account* a, uint32_t bonusSec = 0,
+                   uint64_t coinSession = 0) {
     String json = String("{\"success\":") + (ok ? "true" : "false");
     if (error && error[0]) json += String(",\"error\":\"") + error + "\"";
     if (a) {
@@ -80,6 +90,7 @@ static void answer(int code, bool ok, const char* error, const accounts::Account
         json += String(",\"id\":") + String(a->id) + ",\"name\":\"" + a->name +
                 "\",\"balance_sec\":" + String(a->balanceSec) + ",\"bonus_sec\":" + String(bonusSec);
     }
+    if (coinSession != 0) json += ",\"coin_session\":\"" + coinSessionToken(coinSession) + "\"";
     json += boxTimeJsonField() + "}";
     webServer.send(code, "application/json", json);
 }
@@ -160,16 +171,23 @@ void handleApiAccountScan() {
     uint32_t nowS = accountsNowS();
     bool first = false;
     Result r = t.redeemCard(card.serial, card.seconds, nowS, first, paymentQueueMayReferenceCard);
-    if (r == Result::OK) r = t.signIn(card.serial, (uint8_t)c.slotNum, nowS);
+    uint64_t nonce = (((uint64_t)esp_random() << 32) | esp_random()) & accounts::SESSION_NONCE_MASK;
+    if (nonce == 0) nonce = 1;
+    if (r == Result::OK) r = t.signIn(card.serial, (uint8_t)c.slotNum, nowS, nonce);
     if (r != Result::OK) {
         answer(httpCodeFor(r), false, errorName(r), nullptr);
         return;
     }
     lastReportMs[c.slotNum] = millis();
-    accountsCommit(true); // the starter time and the "this card is used" mark reach flash before the phone is told
+    accountsCommit(false);
+    if (!accountsFlush()) {
+        t.signOut(card.serial, nowS);
+        answer(503, false, "STORAGE_UNAVAILABLE", nullptr);
+        return;
+    }
     diagLog("[ACCT] card %u signed in on slot %d%s\n", (unsigned)card.serial, c.slotNum,
             first ? " (first scan: starter time given)" : "");
-    answer(200, true, "", t.find(card.serial), first ? card.seconds : 0);
+    answer(200, true, "", t.find(card.serial), first ? card.seconds : 0, nonce);
 }
 
 void handleApiAccountName() {
@@ -354,9 +372,17 @@ uint16_t accountCardForPayment(const String& deviceId) {
     return a ? (uint16_t)a->id : 0;
 }
 
-bool savePhonePaymentCredit(size_t queueSlot, uint16_t cardId, const char* txId, int creditSeconds) {
+String phonePaymentSessionSuffix(const String& deviceId) {
+    uint16_t id = accountCardForPayment(deviceId);
+    if (id == 0) return "-s" + coinSessionToken(0);
+    uint64_t nonce = accountsTable().cardSession(*accountsTable().find(id));
+    return nonce == 0 ? String("") : "-s" + coinSessionToken(nonce);
+}
+
+bool savePhonePaymentCredit(size_t queueSlot, uint16_t cardId, const char* txId, int creditSeconds, bool bankOnly) {
     if (!accountsReady() || creditSeconds <= 0) return false;
-    Result r = accountsTable().creditQueuedPayment(queueSlot, cardId, (uint32_t)creditSeconds, txId, accountsNowS());
+    Result r =
+        accountsTable().creditQueuedPayment(queueSlot, cardId, (uint32_t)creditSeconds, txId, accountsNowS(), bankOnly);
     if (r == Result::OK) accountsCommit(false);
     if (r != Result::OK && r != Result::DUPLICATE_TX) return false;
     // A duplicate may be the in-memory receipt from a failed save. Check durability on every ACK.

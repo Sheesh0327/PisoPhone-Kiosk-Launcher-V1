@@ -96,6 +96,29 @@ int main() {
     CHECK(std::string(t.find(42)->name) == "Pedro");         // refused names change nothing
     CHECK(t.setName(999, "Juan") == Result::NO_SUCH_ACCOUNT);
 
+    // A fresh login (even using the same card) gets a new nonce. The nonce and queue receipts survive together.
+    {
+        AccountTable players;
+        CHECK(scan(players, 7, 1, T0) == Result::OK);
+        CHECK(players.cardSession(*players.find(7)) == 0);
+        CHECK(players.signIn(7, 1, T0, 0xabcdef) == Result::OK);
+        CHECK(players.cardSession(*players.find(7)) == 0xabcdef);
+        CHECK(players.creditQueuedPayment(0, 7, 60, "credit", T0) == Result::OK);
+        auto image = save(players);
+        CHECK(players.deserialize(image.data(), image.size()));
+        CHECK(players.cardSession(*players.find(7)) == 0xabcdef);
+        CHECK(players.creditQueuedPayment(0, 7, 60, "credit", T0, true) == Result::DUPLICATE_TX);
+        CHECK(players.creditQueuedPayment(1, 7, 20, "late", T0, true) == Result::ALREADY_SIGNED_IN);
+        CHECK(players.find(7)->balanceSec == BONUS + 60);
+        CHECK(players.signOut(7, T0) == Result::OK);
+        CHECK(players.cardSession(*players.find(7)) == 0);
+        CHECK(players.creditQueuedPayment(1, 7, 20, "late", T0, true) == Result::OK);
+        CHECK(players.signIn(7, 1, T0, 0x123456) == Result::OK);
+        CHECK(players.cardSession(*players.find(7)) == 0x123456);
+        CHECK(scan(players, 8, 1, T0) == Result::OK);
+        CHECK(players.findBySlot(1)->id == 8 && players.cardSession(*players.find(7)) == 0);
+    }
+
     // ---- credits are idempotent for the transaction in each queue slot ----
     CHECK(t.creditQueuedPayment(0, 42, 600, "tx-1", T0) == Result::OK);
     CHECK(t.creditQueuedPayment(0, 42, 600, "tx-1", T0) == Result::DUPLICATE_TX);
