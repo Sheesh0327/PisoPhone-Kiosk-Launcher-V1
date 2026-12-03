@@ -149,6 +149,7 @@ and `acct_bal`, which report who is signed in on that slot. A phone that sees it
 The box records the card when a coin enters the queue. A successful card scan returns a `coin_session` nonce. Coin IDs carry that
 nonce in a `-s<12 hex digits>` suffix. The existing coin proof covers the full ID for WebSocket, status polling, and HTTP push.
 The all-zero suffix identifies an anonymous payment. IDs without a suffix follow the legacy delivery rules.
+The box stores its sign-in bindings outside the account file so a firmware rollback still sees the original receipt history.
 
 The phone extends the live timer only for the matching session and commits the time with its receipt. After the session closes,
 the phone can request banking using `/api/coinslot/bank` with the `bank` action in the signed request, or `BANK_ONLY` in a push reply
