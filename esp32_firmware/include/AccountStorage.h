@@ -27,5 +27,6 @@ bool accountsReady();                    // false if the filesystem or memory wa
 accounts::AccountTable& accountsTable(); // only valid while accountsReady()
 uint32_t accountsNowS();                 // the box clock in seconds, 0 until a phone has set it
 void accountsCommit(bool urgent);        // urgent: save now (scan, name, sign-out, credit, delete); else within 30 s
+bool accountsFlush();                    // true once all current changes are saved
 
 #endif // ACCOUNT_STORAGE_H

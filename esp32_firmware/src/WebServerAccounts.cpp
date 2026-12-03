@@ -13,6 +13,7 @@
 #include "DeviceManager.h"
 #include "Diagnostics.h"
 #include "InputSafety.h"
+#include "PaymentQueueManager.h"
 #include "Security.h"
 #include "SetupGate.h"
 #include "WebServerAuth.h"
@@ -158,7 +159,7 @@ void handleApiAccountScan() {
     accounts::AccountTable& t = accountsTable();
     uint32_t nowS = accountsNowS();
     bool first = false;
-    Result r = t.redeemCard(card.serial, card.seconds, nowS, first);
+    Result r = t.redeemCard(card.serial, card.seconds, nowS, first, paymentQueueMayReferenceCard);
     if (r == Result::OK) r = t.signIn(card.serial, (uint8_t)c.slotNum, nowS);
     if (r != Result::OK) {
         answer(httpCodeFor(r), false, errorName(r), nullptr);
@@ -302,6 +303,7 @@ void handleApiAccountsDelete() {
     accounts::AccountTable& t = accountsTable();
     const accounts::Account* a = t.find(id);
     if (a && a->signedInSlot != 0) return adminAnswer(409, false, "ALREADY_SIGNED_IN");
+    if (a && paymentQueueMayReferenceCard(id)) return adminAnswer(409, false, "PENDING_PAYMENT");
     Result r = t.deleteAccount(id);
     if (r == Result::OK) {
         accountsCommit(true);
@@ -344,20 +346,23 @@ void accountsOnHeartbeat(int slotNum, const String& deviceId, const String& tsSt
     }
 }
 
-void accountsOnPhonePaymentAcked(const String& deviceId, const String& txId, int creditSeconds) {
-    if (!accountsReady() || creditSeconds <= 0) return;
+uint16_t accountCardForPayment(const String& deviceId) {
+    if (!accountsReady()) return 0;
     int idx = findSlotIndexForDevice(deviceId, "");
-    if (idx < 0) return;
-    accounts::AccountTable& t = accountsTable();
-    const accounts::Account* a = t.findBySlot((uint8_t)phoneSlots[idx].slotNum);
-    if (!a) return;
-    uint32_t id = a->id;
-    // The tx id makes this count once however often the phone repeats its acknowledgement.
-    Result r = t.creditSeconds(id, (uint32_t)creditSeconds, std::string("pay:") + txId.c_str(), accountsNowS());
-    if (r == Result::OK) {
-        accountsCommit(true);
-        diagLog("[ACCT] card %u credited %d s\n", (unsigned)id, creditSeconds);
-    }
+    if (idx < 0) return 0;
+    const accounts::Account* a = accountsTable().findBySlot((uint8_t)phoneSlots[idx].slotNum);
+    return a ? (uint16_t)a->id : 0;
+}
+
+bool savePhonePaymentCredit(size_t queueSlot, uint16_t cardId, const char* txId, int creditSeconds) {
+    if (!accountsReady() || creditSeconds <= 0) return false;
+    Result r = accountsTable().creditQueuedPayment(queueSlot, cardId, (uint32_t)creditSeconds, txId, accountsNowS());
+    if (r == Result::OK) accountsCommit(false);
+    if (r != Result::OK && r != Result::DUPLICATE_TX) return false;
+    // A duplicate may be the in-memory receipt from a failed save. Check durability on every ACK.
+    if (!accountsFlush()) return false;
+    if (r == Result::OK) diagLog("[ACCT] card %u credited %d s\n", (unsigned)cardId, creditSeconds);
+    return true;
 }
 
 void accountsWatchdogLoop() {

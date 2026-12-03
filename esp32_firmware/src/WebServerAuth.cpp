@@ -61,7 +61,7 @@ void processWorkerAcks() {
     WorkerAck ack;
     // bounded per pass so a burst cannot stall the coin loop
     for (int n = 0; n < WORKER_ACK_QUEUE_LEN && xQueueReceive(workerAckQueue, &ack, 0) == pdTRUE; n++) {
-        if (acknowledgePhonePayment(String(ack.deviceId), String(ack.txId))) {
+        if (acknowledgePhonePayment(String(ack.deviceId), String(ack.txId)) == PhonePaymentAck::Settled) {
             Serial.printf("[AUTH WORKER] Durable phone ACK accepted for tx_id='%s' (device: %s)\n", ack.txId,
                           ack.deviceId);
         }

@@ -24,8 +24,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
-static const int MAX_PAYMENT_QUEUE_SIZE = 20;
-static const uint32_t PAYMENT_RECORD_MAGIC = 0x50415932UL; // "PAY2"
+static const int MAX_PAYMENT_QUEUE_SIZE = PAYMENT_QUEUE_SLOTS;
 static const unsigned long RETRY_INTERVAL_MS = 10000;
 // A record the target never acknowledges (phone unpaired, replaced or factory reset) would
 // otherwise be retried forever, and enough of them block all arming via isPaymentQueueFull().
@@ -88,7 +87,7 @@ static bool knownOwnerCode(uint8_t code) {
 static bool validRecord(const PaymentRecord& rec) {
     return rec.magic == PAYMENT_RECORD_MAGIC && rec.txId[0] != '\0' && rec.targetId[0] != '\0' && rec.pulses > 0 &&
            memchr(rec.txId, '\0', sizeof(rec.txId)) && memchr(rec.targetId, '\0', sizeof(rec.targetId)) &&
-           knownOwnerCode(rec.ownerType);
+           knownOwnerCode(rec.ownerType) && (rec.paymentCard() == 0 || rec.creditSeconds > 0);
 }
 
 static bool persistRecord(int index, const PaymentRecord& rec) {
@@ -101,12 +100,13 @@ static bool persistRecord(int index, const PaymentRecord& rec) {
 }
 
 static bool eraseRecord(int index) {
-    Preferences storage;
-    if (!storage.begin("pay_queue", false)) return false;
+    nvs_handle_t storage;
+    if (nvs_open("pay_queue", NVS_READWRITE, &storage) != ESP_OK) return false;
     String key = recordKey(index);
-    bool removed = !storage.isKey(key.c_str()) || storage.remove(key.c_str());
-    storage.end();
-    return removed;
+    esp_err_t status = nvs_erase_key(storage, key.c_str());
+    if (status == ESP_OK || status == ESP_ERR_NVS_NOT_FOUND) status = nvs_commit(storage);
+    nvs_close(storage);
+    return status == ESP_OK;
 }
 
 static void resetSlotLocked(int index) {
@@ -203,7 +203,7 @@ void initPaymentQueue() {
     nvs_close(storage);
     if (!loaded) {
         unlockQueue();
-        logRestoreFailure(status == ESP_OK ? "invalid PAY2 record" : esp_err_to_name(status), failedSlot);
+        logRestoreFailure(status == ESP_OK ? "invalid payment record" : esp_err_to_name(status), failedSlot);
         return;
     }
 
@@ -293,7 +293,9 @@ bool canPerformRebootOrOta() {
 
 bool enqueuePendingPayment(const String& txId, const String& targetId, int pulses, CoinSlotOwnerType ownerType,
                            int creditSeconds) {
-    if (txId.length() == 0 || txId.length() >= sizeof(((PaymentRecord*)0)->txId) || targetId.length() == 0 ||
+    uint8_t ownerCode = ownerCodeOf(ownerType);
+    size_t txIdLimit = ownerCode == 1 ? PaymentRecord::CARD_MARKER_INDEX : sizeof(PaymentRecord::txId);
+    if (txId.length() == 0 || txId.length() >= txIdLimit || targetId.length() == 0 ||
         targetId.length() >= sizeof(((PaymentRecord*)0)->targetId) || pulses <= 0 || !knownOwnerType(ownerType)) {
         Serial.println("[PAY QUEUE] Rejected invalid payment record.");
         return false;
@@ -353,7 +355,6 @@ bool enqueuePendingPayment(const String& txId, const String& targetId, int pulse
         unlockQueue();
         Serial.println("[PAY QUEUE] Cannot record payment: queue is full.");
         // The coin is in the box and cannot be remembered by the queue: write it down where the operator will see it.
-        uint8_t ownerCode = ownerCodeOf(ownerType);
         orphanRecord(txId.c_str(), targetId.c_str(), ownerCode, (uint32_t)pulses, (uint32_t)creditSeconds, 0,
                      orphans::NOT_QUEUED);
         return false;
@@ -366,7 +367,12 @@ bool enqueuePendingPayment(const String& txId, const String& targetId, int pulse
     strncpy(rec.targetId, targetId.c_str(), sizeof(rec.targetId) - 1);
     rec.pulses = pulses;
     rec.creditSeconds = creditSeconds;
-    rec.ownerType = ownerCodeOf(ownerType);
+    rec.ownerType = ownerCode;
+#if PISO_HAS_PHONES
+    if (ownerType == CoinSlotOwnerType::PHONE) {
+        rec.captureCard(creditSeconds > 0 ? accountCardForPayment(targetId) : 0);
+    }
+#endif
     rec.timestamp = getCurrentMasterTimeMs();
 
     // Retain in RAM under all conditions (never lose in-flight transactions or change tx_id)
@@ -434,30 +440,46 @@ static bool acknowledgeMatchingPayment(const String& txId, const String* session
 #endif
 
 #if PISO_HAS_PHONES
-// The seconds a queued phone payment is worth, or 0 when there is no such payment (already acknowledged, or not this
-// phone's). Only reads: nothing is erased.
-static int peekPhonePaymentCredit(const String& deviceId, const String& txId) {
-    int credit = 0;
+bool paymentQueueMayReferenceCard(uint32_t cardId) {
+    lockQueue();
+    bool referenced = !paymentQueueRestored;
+    for (int i = 0; i < MAX_PAYMENT_QUEUE_SIZE && !referenced; i++) {
+        referenced = paymentSlotUsed[i] && paymentQueue[i].paymentCard() == cardId;
+    }
+    unlockQueue();
+    return referenced;
+}
+
+PhonePaymentAck acknowledgePhonePayment(const String& deviceId, const String& txId) {
+    if (deviceId.length() == 0 || txId.length() == 0) return PhonePaymentAck::NoMatch;
+    if (!isPaymentQueueRestored()) return PhonePaymentAck::Retry;
+
+    // All phone ACK sources run on the loop task. Copy the record so the SPIFFS save runs outside the queue lock.
+    PaymentRecord rec;
+    int slot = -1;
+    bool persisted = false;
     lockQueue();
     for (int i = 0; i < MAX_PAYMENT_QUEUE_SIZE; i++) {
-        if (paymentSlotUsed[i] && paymentQueue[i].ownerType == 1 && String(paymentQueue[i].txId) == txId &&
-            String(paymentQueue[i].targetId) == deviceId) {
-            credit = paymentQueue[i].creditSeconds;
+        if (paymentSlotUsed[i] && paymentQueue[i].ownerType == 1 && txId == paymentQueue[i].txId &&
+            deviceId == paymentQueue[i].targetId) {
+            rec = paymentQueue[i];
+            slot = i;
+            persisted = paymentSlotPersisted[i];
             break;
         }
     }
     unlockQueue();
-    return credit;
-}
-
-bool acknowledgePhonePayment(const String& deviceId, const String& txId) {
-    if (deviceId.length() == 0 || txId.length() == 0 || !isPaymentQueueRestored()) return false;
-    // A player signed in on that phone also gets the coin's time. This is done BEFORE the queued payment is erased: if the
-    // power fails in between, the box still holds the payment and offers it again, and the transaction id makes the
-    // account count it once. Done after, a power cut would lose the coin's time from the account for good.
-    int credit = peekPhonePaymentCredit(deviceId, txId);
-    if (credit > 0) accountsOnPhonePaymentAcked(deviceId, txId, credit);
-    return acknowledgeMatchingPayment(txId, &deviceId, 1);
+    if (slot < 0) return PhonePaymentAck::NoMatch;
+    PhonePaymentAck ack = settlePhonePayment(
+        rec, persisted,
+        [slot](uint16_t cardId, const char* id, int seconds) {
+            return savePhonePaymentCredit(slot, cardId, id, seconds);
+        },
+        [&] { return acknowledgeMatchingPayment(txId, &deviceId, 1); });
+    if (ack == PhonePaymentAck::Settled && !rec.hasCardAttribution()) {
+        diagLog("[PAY QUEUE] Legacy phone payment '%s' had no saved card attribution.\n", rec.txId);
+    }
+    return ack;
 }
 
 int getPendingPhonePaymentsJson(const String& deviceId, String& outJsonArray) {
