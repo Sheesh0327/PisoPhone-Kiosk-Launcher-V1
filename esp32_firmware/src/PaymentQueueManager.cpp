@@ -4,6 +4,7 @@
 // the queue is nearly full, so a coin is never accepted that cannot be recorded.
 
 #include "PaymentQueueManager.h"
+#include "PaymentQueueRestore.h"
 #if PISO_HAS_PHONES
 #include "WebServerAccounts.h"
 #include "ControllerWebSocket.h"
@@ -19,6 +20,7 @@
 #include "OrphanPayments.h"
 
 #include <Preferences.h>
+#include <nvs.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
@@ -39,7 +41,12 @@ static unsigned long lastDispatchMs[MAX_PAYMENT_QUEUE_SIZE] = {0};
 static unsigned long firstSeenMs[MAX_PAYMENT_QUEUE_SIZE] = {0};
 static int activePaymentCount = 0;
 static SemaphoreHandle_t paymentQueueMutex = nullptr;
+static bool paymentQueueRestored = false;
 static bool paymentStorageReady = false;
+static unsigned long lastRestoreAttemptMs = 0;
+static uint32_t restoreFailures = 0;
+// IDF may invalidate an unreadable entry internally. Once seen, it cannot become a free slot on a cold retry.
+static uint32_t observedPaymentKeys = 0;
 
 static String recordKey(int index) {
     char key[8];
@@ -80,6 +87,7 @@ static bool knownOwnerCode(uint8_t code) {
 
 static bool validRecord(const PaymentRecord& rec) {
     return rec.magic == PAYMENT_RECORD_MAGIC && rec.txId[0] != '\0' && rec.targetId[0] != '\0' && rec.pulses > 0 &&
+           memchr(rec.txId, '\0', sizeof(rec.txId)) && memchr(rec.targetId, '\0', sizeof(rec.targetId)) &&
            knownOwnerCode(rec.ownerType);
 }
 
@@ -120,56 +128,103 @@ static void unlockQueue() {
     if (paymentQueueMutex != nullptr) xSemaphoreGive(paymentQueueMutex);
 }
 
+static void logRestoreFailure(const char* reason, int slot = -1) {
+    if (++restoreFailures == 1 || restoreFailures % 60 == 0) {
+        diagLog("[PAY QUEUE] Restore failed (%s, slot %d). Payments paused until recovery.\n", reason, slot);
+    }
+}
+
+// get_used_entry_count propagates page read errors. It also lets us distinguish a genuinely empty
+// namespace from IDF 4's null iterator on an allocation failure.
+static esp_err_t listPaymentKeys(nvs_handle_t storage, uint32_t& mask) {
+    size_t entries = 0;
+    esp_err_t status = nvs_get_used_entry_count(storage, &entries);
+    if (status != ESP_OK || entries == 0) return status;
+    nvs_iterator_t it = nvs_entry_find("nvs", "pay_queue", NVS_TYPE_ANY);
+    if (!it) return ESP_FAIL;
+    while (it) {
+        nvs_entry_info_t info;
+        nvs_entry_info(it, &info);
+        int slot = payrestore::slotIndex(info.key);
+        if (slot >= 0) mask |= 1UL << slot;
+        it = nvs_entry_next(it); // IDF 4 releases the iterator at the end
+    }
+    return ESP_OK;
+}
+
 void initPaymentQueue() {
+    lastRestoreAttemptMs = millis();
     if (paymentQueueMutex == nullptr) paymentQueueMutex = xSemaphoreCreateMutex();
     if (paymentQueueMutex == nullptr) {
-        Serial.println("[PAY QUEUE] Failed to create queue mutex; payments disabled.");
-        paymentStorageReady = false;
+        logRestoreFailure("no queue mutex");
         return;
     }
-
     lockQueue();
-    memset(paymentQueue, 0, sizeof(paymentQueue));
-    memset(paymentSlotUsed, 0, sizeof(paymentSlotUsed));
-    memset(paymentSlotPersisted, 0, sizeof(paymentSlotPersisted));
-    memset(lastPersistAttemptMs, 0, sizeof(lastPersistAttemptMs));
-    memset(persistRetryCount, 0, sizeof(persistRetryCount));
-    memset(lastDispatchMs, 0, sizeof(lastDispatchMs));
-    memset(firstSeenMs, 0, sizeof(firstSeenMs));
-    activePaymentCount = 0;
-    paymentStorageReady = false;
-
-    Preferences storage;
-    if (!storage.begin("pay_queue", false)) {
-        Serial.println("[PAY QUEUE] Failed to open persistent payment storage.");
+    if (paymentQueueRestored) {
         unlockQueue();
         return;
     }
-    paymentStorageReady = true;
-
-    for (int i = 0; i < MAX_PAYMENT_QUEUE_SIZE; i++) {
-        String key = recordKey(i);
-        size_t length = storage.getBytesLength(key.c_str());
-        if (length == 0) continue;
-
-        PaymentRecord rec;
-        memset(&rec, 0, sizeof(rec));
-        if (length == sizeof(rec) && storage.getBytes(key.c_str(), &rec, sizeof(rec)) == sizeof(rec) &&
-            validRecord(rec)) {
-            paymentQueue[i] = rec;
-            paymentSlotUsed[i] = true;
-            paymentSlotPersisted[i] = true;
-            firstSeenMs[i] = millis();
-            activePaymentCount++;
-            Serial.printf("[PAY QUEUE] Restored tx_id='%s' for '%s'.\n", rec.txId, rec.targetId);
-        } else {
-            storage.remove(key.c_str());
-            Serial.printf("[PAY QUEUE] Removed invalid record in slot %d.\n", i);
-        }
+    nvs_handle_t storage;
+    esp_err_t status = nvs_open("pay_queue", NVS_READWRITE, &storage); // also opens a fresh namespace on first boot
+    if (status != ESP_OK) {
+        unlockQueue();
+        logRestoreFailure(esp_err_to_name(status));
+        return;
     }
-    storage.end();
-    Serial.printf("[PAY QUEUE] Ready with %d pending payment(s).\n", activePaymentCount);
+    int failedSlot = -1;
+    status = listPaymentKeys(storage, observedPaymentKeys);
+    auto read = [&](size_t i, PaymentRecord& rec) {
+        char key[8];
+        snprintf(key, sizeof(key), "rec_%02u", (unsigned)i);
+        uint32_t bit = 1UL << i;
+        bool listed = (observedPaymentKeys & bit) != 0;
+        size_t length = 0;
+        status = nvs_get_blob(storage, key, nullptr, &length);
+        bool valid = false;
+        if (status == ESP_OK) {
+            observedPaymentKeys |= bit;
+            if (listed && length == sizeof(rec)) {
+                status = nvs_get_blob(storage, key, &rec, &length);
+                valid = status == ESP_OK && length == sizeof(rec) && validRecord(rec);
+            }
+        }
+        auto result = payrestore::Read::Error;
+        if (status == ESP_OK) result = payrestore::Read::Ok;
+        if (status == ESP_ERR_NVS_NOT_FOUND) result = payrestore::Read::NotFound;
+        return payrestore::classify(listed, result, valid);
+    };
+    // A page invalidated by a flash read fault can disappear from later key lookups.
+    auto healthy = [&]() {
+        nvs_stats_t stats;
+        status = nvs_get_stats("nvs", &stats);
+        return status == ESP_OK;
+    };
+    bool loaded = status == ESP_OK && payrestore::scan(paymentQueue, paymentSlotUsed, read, healthy, failedSlot);
+    nvs_close(storage);
+    if (!loaded) {
+        unlockQueue();
+        logRestoreFailure(status == ESP_OK ? "invalid PAY2 record" : esp_err_to_name(status), failedSlot);
+        return;
+    }
+
+    for (int i = 0; i < MAX_PAYMENT_QUEUE_SIZE; ++i) {
+        if (!paymentSlotUsed[i]) continue;
+        paymentSlotPersisted[i] = true;
+        firstSeenMs[i] = millis();
+        ++activePaymentCount;
+    }
+    paymentQueueRestored = true;
+    paymentStorageReady = restoreFailures == 0; // a recovered store must pass the write probe before a new reservation
+    int count = activePaymentCount;
     unlockQueue();
+    diagLog("[PAY QUEUE] Restored queue with %d pending payment(s).\n", count);
+}
+
+bool isPaymentQueueRestored() {
+    lockQueue();
+    bool restored = paymentQueueRestored;
+    unlockQueue();
+    return restored;
 }
 
 bool isPaymentQueueFull() {
@@ -202,7 +257,7 @@ bool hasUnpersistedPayments() {
 
 int getPendingPaymentCount() {
     lockQueue();
-    int count = activePaymentCount;
+    int count = paymentQueueRestored ? activePaymentCount : -1;
     unlockQueue();
     return count;
 }
@@ -245,6 +300,10 @@ bool enqueuePendingPayment(const String& txId, const String& targetId, int pulse
     }
 
     lockQueue();
+    if (!paymentQueueRestored) {
+        unlockQueue();
+        return false;
+    }
     for (int i = 0; i < MAX_PAYMENT_QUEUE_SIZE; i++) {
         if (paymentSlotUsed[i] && String(paymentQueue[i].txId) == txId) {
             unlockQueue();
@@ -392,7 +451,7 @@ static int peekPhonePaymentCredit(const String& deviceId, const String& txId) {
 }
 
 bool acknowledgePhonePayment(const String& deviceId, const String& txId) {
-    if (deviceId.length() == 0 || txId.length() == 0) return false;
+    if (deviceId.length() == 0 || txId.length() == 0 || !isPaymentQueueRestored()) return false;
     // A player signed in on that phone also gets the coin's time. This is done BEFORE the queued payment is erased: if the
     // power fails in between, the box still holds the payment and offers it again, and the transaction id makes the
     // account count it once. Done after, a power cut would lose the coin's time from the account for good.
@@ -403,6 +462,7 @@ bool acknowledgePhonePayment(const String& deviceId, const String& txId) {
 
 int getPendingPhonePaymentsJson(const String& deviceId, String& outJsonArray) {
     if (deviceId.length() == 0) return 0;
+    if (!isPaymentQueueRestored()) return -1;
     lockQueue();
     int foundCount = 0;
     outJsonArray = "[";
@@ -422,11 +482,12 @@ int getPendingPhonePaymentsJson(const String& deviceId, String& outJsonArray) {
 }
 
 bool acknowledgeControllerPayment(const String& sessionId, const String& txId) {
+    if (!isPaymentQueueRestored()) return false;
     return acknowledgeMatchingPayment(txId, &sessionId, 2);
 }
 
 void dispatchPendingControllerPayments(const String& sessionId) {
-    if (sessionId.length() == 0) return;
+    if (sessionId.length() == 0 || !isPaymentQueueRestored()) return;
 
     for (int i = 0; i < MAX_PAYMENT_QUEUE_SIZE; i++) {
         PaymentRecord rec;
@@ -449,6 +510,7 @@ void dispatchPendingControllerPayments(const String& sessionId) {
 
 #if PISO_HAS_GATEWAY
 int getPendingGatewayPulses(const String& targetId) {
+    if (!isPaymentQueueRestored()) return -1;
     if (targetId.length() == 0) return 0;
     lockQueue();
     int total = 0;
@@ -462,6 +524,7 @@ int getPendingGatewayPulses(const String& targetId) {
 }
 
 int acknowledgeGatewayPayments(const String& targetId) {
+    if (!isPaymentQueueRestored()) return -1;
     if (targetId.length() == 0) return 0;
     int pulses = 0;
     lockQueue();
@@ -480,6 +543,7 @@ int acknowledgeGatewayPayments(const String& targetId) {
 #endif
 
 int clearPaymentQueue(bool recordOrphans) {
+    if (!isPaymentQueueRestored()) return -1;
     lockQueue();
     if (recordOrphans) {
         // Write every payment down first. If one cannot be written, nothing is removed: a payment is never dropped untraced.
@@ -586,6 +650,12 @@ static void probePaymentStorage(unsigned long now) {
 
 void processPendingPaymentRetries() {
     unsigned long now = millis();
+    if (!isPaymentQueueRestored()) {
+        if (now - lastRestoreAttemptMs < 5000UL) return;
+        initPaymentQueue();
+        if (!isPaymentQueueRestored()) return;
+        now = millis(); // restored records have firstSeenMs from the just-completed scan
+    }
     probePaymentStorage(now);
 
     static unsigned long lastEvictionCheckMs = 0;

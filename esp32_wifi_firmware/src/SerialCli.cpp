@@ -29,6 +29,10 @@ static void answerHello() {
 }
 
 static void applySetup(const String& rest) {
+    if (!isPaymentQueueRestored()) {
+        Serial.println("PISO-SETUP-ERR busy");
+        return;
+    }
     if (!provision::acceptsSetup(currentSetupState())) {
         Serial.println("PISO-SETUP-ERR already-set-up");
         return;

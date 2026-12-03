@@ -168,10 +168,14 @@ String diagBuildJson() {
     JsonObject coin = doc.createNestedObject("coin_slot");
     coin["state"] = coinSlotStateName(getCoinSlotState());
     coin["session"] = getActiveCoinSessionId();
-    coin["pending_payments"] = getPendingPaymentCount();
+    bool restored = isPaymentQueueRestored();
+    coin["storage_restored"] = restored;
+    if (restored) {
+        coin["pending_payments"] = getPendingPaymentCount();
+        coin["lifetime_pulses"] = gatewayStore().lifetimePulses();
+    }
     coin["unpersisted_payments"] = hasUnpersistedPayments();
     coin["storage_ready"] = isPaymentStorageReady();
-    coin["lifetime_pulses"] = gatewayStore().lifetimePulses();
 
     nvs_stats_t nvsStats;
     if (nvs_get_stats(nullptr, &nvsStats) == ESP_OK) {

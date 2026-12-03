@@ -186,7 +186,10 @@ String diagBuildJson() {
     JsonObject coin = doc.createNestedObject("coin_slot");
     coin["state"] = coinSlotStateName(getCoinSlotState());
     coin["session"] = getActiveCoinSessionId();
-    coin["pending_payments"] = getPendingPaymentCount();
+    bool restored = isPaymentQueueRestored();
+    coin["storage_restored"] = restored;
+    coin["storage_ready"] = isPaymentStorageReady();
+    if (restored) coin["pending_payments"] = getPendingPaymentCount();
     coin["unpersisted_payments"] = hasUnpersistedPayments();
 
 #if PISO_HAS_PHONES

@@ -110,6 +110,13 @@ bool handleControllerWebSocketHandshake(WiFiClient& client, const String& reques
         return false;
     }
 
+    if (!isPaymentStorageReady()) {
+        client.print("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+                     "{\"error\":\"STORAGE_UNAVAILABLE\"}");
+        client.stop();
+        return false;
+    }
+
     // 5. Upgrade to RFC6455 WebSocket
     String acceptKey = computeSecWebSocketAccept(secKey);
     String response = "HTTP/1.1 101 Switching Protocols\r\n";

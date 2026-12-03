@@ -17,6 +17,7 @@ static const char* const KEY_LIFE_PULSES = "life_pulses";
 static const char* const KEY_PROBE = "probe";
 
 static const int MAX_SLOTS = 16;
+static constexpr uint32_t LIFE_PULSES_BIT = 1UL << MAX_SLOTS;
 static const int PRESSURE_THRESHOLD = 14;
 static const uint32_t RECORD_MAGIC = 0x50574631UL; // "PWF1"
 static const size_t MAX_SESSION_LEN = 64;
@@ -35,39 +36,18 @@ struct SessionRecord {
 };
 
 enum class AckResult { Ok, Busy, StorageError };
+enum class RestoreRead { Ok, Missing, Error };
 
 template <class Store> class GatewaySessionStore {
 public:
-    explicit GatewaySessionStore(Store& store) : store_(store) { resetInMemory(); }
+    explicit GatewaySessionStore(Store& store) : store_(store) {}
 
     bool init(uint32_t nowMs) {
-        resetInMemory();
-        if (!store_.begin(NVS_PAY_NAMESPACE, false)) {
-            storageReady_ = false;
-            return false;
-        }
-        storageReady_ = true;
-        lifePulses_ = store_.getULong(KEY_LIFE_PULSES, 0);
-
-        for (int i = 0; i < MAX_SLOTS; i++) {
-            char key[8];
-            slotKey(i, key, sizeof(key));
-            size_t len = store_.getBytesLength(key);
-            if (len == 0) continue;
-
-            SessionRecord rec{};
-            if (len == sizeof(rec) && store_.getBytes(key, &rec, sizeof(rec)) == sizeof(rec) && validRecord(rec)) {
-                records_[i] = rec;
-                slotUsed_[i] = true;
-                slotPersisted_[i] = true;
-                firstSeenMs_[i] = nowMs;
-                activeCount_++;
-            } else {
-                store_.remove(key);
-            }
-        }
-        store_.end();
-        return true;
+        if (hasProbed_ || restored_) return storageReady_;
+        storageReady_ = restore(nowMs);
+        hasProbed_ = !storageReady_;
+        lastProbeMs_ = nowMs;
+        return storageReady_;
     }
 
     bool hasSession(const std::string& session) const { return findSlot(session) >= 0; }
@@ -78,10 +58,12 @@ public:
     }
 
     uint32_t lifetimePulses() const { return lifePulses_; }
+    bool isRestored() const { return restored_; }
     bool isStorageReady() const { return storageReady_; }
     int activeCount() const { return activeCount_; }
 
     bool hasUnpersisted() const {
+        if (!restored_) return false;
         if (lifeDirty_) return true;
         for (int i = 0; i < MAX_SLOTS; i++) {
             if (slotUsed_[i] && !slotPersisted_[i]) return true;
@@ -105,7 +87,7 @@ public:
     }
 
     bool recordPulses(const std::string& session, int count, uint32_t nowMs, uint64_t masterNowMs) {
-        if (session.empty() || session.size() > MAX_SESSION_LEN || count <= 0) return false;
+        if (!restored_ || session.empty() || session.size() > MAX_SESSION_LEN || count <= 0) return false;
 
         int idx = findSlot(session);
         if (idx < 0) {
@@ -155,6 +137,7 @@ public:
 
     AckResult acknowledge(const std::string& session, bool sessionBusy, int& acknowledgedOut) {
         acknowledgedOut = 0;
+        if (!restored_) return AckResult::StorageError;
         if (sessionBusy) return AckResult::Busy;
 
         int idx = findSlot(session);
@@ -169,6 +152,7 @@ public:
     }
 
     int evictExpired(uint32_t nowMs, uint64_t masterNowMs, const std::string& activeSession) {
+        if (!restored_) return 0;
         bool underPressure = activeCount_ >= PRESSURE_THRESHOLD;
         uint64_t ttl = underPressure ? TTL_PRESSURE_MS : TTL_NORMAL_MS;
         int evicted = 0;
@@ -200,6 +184,9 @@ public:
         hasProbed_ = true;
         lastProbeMs_ = nowMs;
 
+        // Recover a delayed boot snapshot before using the same write probe as a runtime failure.
+        if (!restored_ && !restore(nowMs)) return false;
+
         bool ok = false;
         if (store_.begin(NVS_PAY_NAMESPACE, false)) {
             ok = store_.putULong(KEY_PROBE, nowMs) > 0;
@@ -211,6 +198,11 @@ public:
     }
 
     void tick(uint32_t nowMs, uint64_t masterNowMs, const std::string& activeSession) {
+        if (!restored_) {
+            probeStorage(nowMs);
+            return;
+        }
+
         bool wroteAny = false;
         // 1. Retry unpersisted life_pulses / session records with exponential backoff.
         if (lifeDirty_) {
@@ -263,6 +255,68 @@ public:
     static void slotKey(int index, char* buf, size_t len) { snprintf(buf, len, "rec_%02d", index); }
 
 private:
+    bool restore(uint32_t nowMs) {
+        uint32_t presentKeys = 0;
+        if (!store_.beginRestore(presentKeys)) {
+            store_.reportRestoreFailure(nowMs, NVS_PAY_NAMESPACE, nullptr);
+            return false;
+        }
+        // A key observed earlier in this boot must not become an empty slot on a later retry.
+        knownRestoreKeys_ |= presentKeys;
+
+        uint32_t lifetime = 0;
+        RestoreRead lifetimeResult = store_.readRestoreLifetime(lifetime);
+        if (const char* issue = restoreReadIssue(lifetimeResult, LIFE_PULSES_BIT))
+            return failRestore(nowMs, KEY_LIFE_PULSES, issue);
+        if (lifetimeResult == RestoreRead::Ok) knownRestoreKeys_ |= LIFE_PULSES_BIT;
+
+        int count = 0;
+        // Stage in the existing arrays. They remain invisible to callers until the entire scan succeeds.
+        for (int i = 0; i < MAX_SLOTS; i++) {
+            SessionRecord record{};
+            RestoreRead result = store_.readRestoreRecord(i, record);
+            const char* issue = restoreReadIssue(result, 1UL << i);
+            if (result == RestoreRead::Ok && !validRecord(record)) issue = "invalid session record";
+            if (issue != nullptr) {
+                char key[8];
+                slotKey(i, key, sizeof(key));
+                return failRestore(nowMs, key, issue);
+            }
+
+            bool present = result == RestoreRead::Ok;
+            records_[i] = record;
+            slotUsed_[i] = present;
+            slotPersisted_[i] = present;
+            firstSeenMs_[i] = present ? nowMs : 0;
+            if (present) {
+                knownRestoreKeys_ |= 1UL << i;
+                count++;
+            }
+        }
+
+        if (!store_.finishRestore()) {
+            store_.reportRestoreFailure(nowMs, NVS_PAY_NAMESPACE, nullptr);
+            return false;
+        }
+        lifePulses_ = lifetime;
+        activeCount_ = count;
+        restored_ = true;
+        return true;
+    }
+
+    const char* restoreReadIssue(RestoreRead result, uint32_t keyBit) const {
+        if (result == RestoreRead::Error) return store_.restoreReadError();
+        if (result == RestoreRead::Missing && (knownRestoreKeys_ & keyBit) != 0)
+            return "present key is unreadable or has a different type";
+        return nullptr;
+    }
+
+    bool failRestore(uint32_t nowMs, const char* key, const char* reason) {
+        store_.endRestore();
+        store_.reportRestoreFailure(nowMs, key, reason);
+        return false;
+    }
+
     static bool validRecord(const SessionRecord& rec) {
         if (rec.magic != RECORD_MAGIC || rec.session[0] == '\0' || rec.pulses <= 0) return false;
         for (size_t i = 0; i <= MAX_SESSION_LEN; i++) {
@@ -272,31 +326,11 @@ private:
     }
 
     int findSlot(const std::string& session) const {
-        if (session.empty()) return -1;
+        if (!restored_ || session.empty()) return -1;
         for (int i = 0; i < MAX_SLOTS; i++) {
             if (slotUsed_[i] && session == records_[i].session) return i;
         }
         return -1;
-    }
-
-    void resetInMemory() {
-        for (int i = 0; i < MAX_SLOTS; i++)
-            records_[i] = SessionRecord{};
-        std::memset(slotUsed_, 0, sizeof(slotUsed_));
-        std::memset(slotPersisted_, 0, sizeof(slotPersisted_));
-        std::memset(firstSeenMs_, 0, sizeof(firstSeenMs_));
-        std::memset(lastPersistAttemptMs_, 0, sizeof(lastPersistAttemptMs_));
-        std::memset(persistRetries_, 0, sizeof(persistRetries_));
-        activeCount_ = 0;
-        lifePulses_ = 0;
-        lifeDirty_ = false;
-        lifeRetries_ = 0;
-        lastLifeAttemptMs_ = 0;
-        storageReady_ = false;
-        hasProbed_ = false;
-        lastProbeMs_ = 0;
-        hasEvictTick_ = false;
-        lastEvictTickMs_ = 0;
     }
 
     void clearSlot(int idx) {
@@ -349,12 +383,12 @@ private:
     }
 
     Store& store_;
-    SessionRecord records_[MAX_SLOTS];
-    bool slotUsed_[MAX_SLOTS];
-    bool slotPersisted_[MAX_SLOTS];
-    uint32_t firstSeenMs_[MAX_SLOTS];
-    uint32_t lastPersistAttemptMs_[MAX_SLOTS];
-    uint8_t persistRetries_[MAX_SLOTS];
+    SessionRecord records_[MAX_SLOTS]{};
+    bool slotUsed_[MAX_SLOTS]{};
+    bool slotPersisted_[MAX_SLOTS]{};
+    uint32_t firstSeenMs_[MAX_SLOTS]{};
+    uint32_t lastPersistAttemptMs_[MAX_SLOTS]{};
+    uint8_t persistRetries_[MAX_SLOTS]{};
     int activeCount_ = 0;
 
     uint32_t lifePulses_ = 0;
@@ -362,7 +396,9 @@ private:
     uint8_t lifeRetries_ = 0;
     uint32_t lastLifeAttemptMs_ = 0;
 
+    bool restored_ = false;
     bool storageReady_ = false;
+    uint32_t knownRestoreKeys_ = 0;
     bool hasProbed_ = false;
     uint32_t lastProbeMs_ = 0;
     bool hasEvictTick_ = false;
@@ -378,27 +414,39 @@ private:
 #ifdef ARDUINO
 #include <Arduino.h>
 #include <Preferences.h>
+#include <nvs.h>
 
 class NvsPreferencesStore {
 public:
     bool begin(const char* ns, bool readOnly) { return prefs_.begin(ns, readOnly); }
     void end() { prefs_.end(); }
-    size_t getBytesLength(const char* key) { return prefs_.getBytesLength(key); }
-    size_t getBytes(const char* key, void* buf, size_t len) { return prefs_.getBytes(key, buf, len); }
+    bool beginRestore(uint32_t& presentKeys);
+    void endRestore() { nvs_close(restoreHandle_); }
+    bool finishRestore();
+    sessionstore::RestoreRead readRestoreLifetime(uint32_t& value);
+    sessionstore::RestoreRead readRestoreRecord(int index, sessionstore::SessionRecord& record);
+    const char* restoreReadError() const { return esp_err_to_name(restoreError_); }
+    void reportRestoreFailure(uint32_t nowMs, const char* key, const char* reason);
     size_t putBytes(const char* key, const void* buf, size_t len) { return prefs_.putBytes(key, buf, len); }
-    uint32_t getULong(const char* key, uint32_t def) { return prefs_.getULong(key, def); }
     size_t putULong(const char* key, uint32_t val) { return prefs_.putULong(key, val); }
     bool isKey(const char* key) { return prefs_.isKey(key); }
     bool remove(const char* key) { return prefs_.remove(key); }
     bool clear() { return prefs_.clear(); }
 
 private:
+    sessionstore::RestoreRead restoreReadResult(esp_err_t result);
+
     Preferences prefs_;
+    nvs_handle_t restoreHandle_ = 0;
+    esp_err_t restoreError_ = ESP_OK;
+    uint32_t lastRestoreReportMs_ = 0;
+    bool hasReportedRestoreFailure_ = false;
 };
 
 void initGatewaySessionStore();
 sessionstore::GatewaySessionStore<NvsPreferencesStore>& gatewayStore();
 bool isPaymentStorageReady();
+bool isPaymentQueueRestored();
 bool hasUnpersistedPayments();
 int getPendingPaymentCount();
 bool canPerformRebootOrOta();
