@@ -17,12 +17,15 @@
 #include <cstring>
 #include <string>
 
+#include "PaymentRecord.h"
+
 namespace accounts {
 
 static const size_t MAX_ACCOUNTS = 600;
 static const uint32_t MAX_ID = 65535;
 static const size_t NAME_LEN = 16;
 static const size_t TX_RING = 64;
+static_assert(PAYMENT_QUEUE_SLOTS <= TX_RING, "Each queue slot needs a persisted credit receipt");
 static const size_t REDEEMED_BYTES = (MAX_ID + 1) / 8;
 
 // Pruning: an account with no time that nobody is using is deleted after this long.
@@ -74,7 +77,7 @@ inline uint64_t txHash(const std::string& txId) {
         h ^= c;
         h *= 1099511628211ULL;
     }
-    return h ? h : 1; // 0 marks an empty slot in the ring
+    return h ? h : 1; // 0 marks an empty receipt
 }
 
 inline uint32_t crc32(const uint8_t* d, size_t n, uint32_t crc = 0) {
@@ -156,11 +159,12 @@ public:
     //  - the card was redeemed before but its account is gone (pruned or deleted): an EMPTY account is created, no bonus.
     // `firstTime` tells which of the last two happened. Capacity is checked before anything changes, so a full table never
     // burns a card's one-time bonus.
-    Result redeemCard(uint32_t id, uint32_t bonusSec, uint32_t nowS, bool& firstTime) {
+    Result redeemCard(uint32_t id, uint32_t bonusSec, uint32_t nowS, bool& firstTime,
+                      bool (*protectCard)(uint32_t) = nullptr) {
         firstTime = false;
         if (!validId(id)) return Result::BAD_CARD;
         if (indexOf(id) >= 0) return Result::OK;
-        if (count_ >= MAX_ACCOUNTS) prune(nowS);
+        if (count_ >= MAX_ACCOUNTS) prune(nowS, protectCard);
         if (count_ >= MAX_ACCOUNTS) return Result::ACCOUNTS_FULL;
 
         Account a;
@@ -221,17 +225,15 @@ public:
         return n;
     }
 
-    // Adds time (a coin, an admin top-up). Each txId counts once, however often the box retries it.
-    Result creditSeconds(uint32_t id, uint32_t sec, const std::string& txId, uint32_t nowS) {
+    // A queue slot cannot hold another transaction until this one is erased. Keep its receipt in that slot of the
+    // existing on-disk transaction ring so no number of credits in other slots can evict it.
+    Result creditQueuedPayment(size_t queueSlot, uint32_t id, uint32_t sec, const std::string& txId, uint32_t nowS) {
+        if (queueSlot >= PAYMENT_QUEUE_SLOTS || txId.empty()) return Result::INTERNAL;
+        uint64_t hash = txHash("pay:" + txId);
+        if (txRing_[queueSlot] == hash) return Result::DUPLICATE_TX;
         int i = indexOf(id);
         if (i < 0) return Result::NO_SUCH_ACCOUNT;
-        if (!txId.empty()) {
-            uint64_t h = txHash(txId);
-            for (size_t k = 0; k < TX_RING; k++)
-                if (txRing_[k] == h) return Result::DUPLICATE_TX;
-            txRing_[txPos_] = h;
-            txPos_ = (uint8_t)((txPos_ + 1) % TX_RING);
-        }
+        txRing_[queueSlot] = hash;
         Account& a = rows_[i];
         a.balanceSec = (sec > UINT32_MAX - a.balanceSec) ? UINT32_MAX : a.balanceSec + sec;
         if (sec > 0) a.everFunded = true;
@@ -240,7 +242,7 @@ public:
     }
 
     // The signed-in phone says how much time it has left. The balance only ever goes DOWN to that figure: more time can come
-    // only through creditSeconds, so a phone cannot make time up.
+    // only through a credit, so a phone cannot make time up.
     Result reportRemaining(uint32_t id, uint8_t slot, uint32_t remainingSec, uint32_t nowS) {
         int i = indexOf(id);
         if (i < 0) return Result::NO_SUCH_ACCOUNT;
@@ -289,7 +291,7 @@ public:
     // Deletes accounts nobody can miss: no time, not signed in, and either untouched for PRUNE_IDLE_S or created and never given
     // any time for PRUNE_NEVER_FUNDED_S. An account with time, or one in use, is never deleted. Does nothing while the box has
     // no clock. A pruned card is not lost: scanning it again recreates an empty account (the starter time was already given).
-    size_t prune(uint32_t nowS) {
+    size_t prune(uint32_t nowS, bool (*protectCard)(uint32_t) = nullptr) {
         if (nowS == 0) return 0;
         size_t removed = 0;
         for (size_t i = 0; i < count_;) {
@@ -297,7 +299,7 @@ public:
             bool unused = a.balanceSec == 0 && a.signedInSlot == 0;
             bool stale = idleFor(nowS, a.lastActiveS) >= PRUNE_IDLE_S;
             bool neverFunded = !a.everFunded && idleFor(nowS, a.createdS) >= PRUNE_NEVER_FUNDED_S;
-            if (unused && (stale || neverFunded)) {
+            if (unused && (stale || neverFunded) && (!protectCard || !protectCard(a.id))) {
                 removeAt(i);
                 removed++;
             } else {
@@ -332,7 +334,7 @@ public:
         out(b, 4);
         put16(b, (uint16_t)count_);
         out(b, 2);
-        b[0] = txPos_;
+        b[0] = txPos_; // legacy ring position; kept in the original file format
         out(b, 1);
         for (size_t k = 0; k < TX_RING; k++) {
             put64(b, txRing_[k]);
@@ -369,6 +371,10 @@ public:
         return true;
     }
 
+    static bool validChecksum(const uint8_t* d, size_t n) {
+        return n >= HEADER_BYTES + 4 && crc32(d, n - 4) == get32(d + n - 4);
+    }
+
     // Replaces the table with the contents of a saved file. Anything damaged (short, wrong magic or version, bad CRC,
     // impossible counts, ids or names) is refused and the table is left as it was.
     bool deserialize(const uint8_t* d, size_t n) {
@@ -377,7 +383,7 @@ public:
         size_t count = get16(d + 9);
         if (count > MAX_ACCOUNTS) return false;
         if (n != HEADER_BYTES + count * ROW_BYTES + 4) return false;
-        if (crc32(d, n - 4) != get32(d + n - 4)) return false;
+        if (!validChecksum(d, n)) return false;
         if (d[11] >= TX_RING) return false;
 
         // Check every row before touching the table, so a damaged file never leaves it half loaded. (The table is large: it

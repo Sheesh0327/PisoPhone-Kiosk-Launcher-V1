@@ -4,16 +4,7 @@
 #include <Arduino.h>
 #include <stdint.h>
 #include "CoinSlotManager.h"
-
-struct PaymentRecord {
-    uint32_t magic;
-    char txId[64];
-    char targetId[97];
-    int pulses;
-    int creditSeconds;
-    uint8_t ownerType; // 1 = PHONE, 2 = CONTROLLER, 3 = GATEWAY (the PisoPhone-only image has no 3)
-    uint64_t timestamp;
-};
+#include "PaymentRecord.h"
 
 void initPaymentQueue();
 bool enqueuePendingPayment(const String& txId, const String& targetId, int pulses, CoinSlotOwnerType ownerType,
@@ -32,7 +23,8 @@ bool canPerformRebootOrOta();
 // pulses that arrived while no session owned the slot: written to the orphan ledger so the operator can see them
 void recordIdleCoin(int pulses);
 #if PISO_HAS_PHONES
-bool acknowledgePhonePayment(const String& deviceId, const String& txId);
+PhonePaymentAck acknowledgePhonePayment(const String& deviceId, const String& txId);
+bool paymentQueueMayReferenceCard(uint32_t cardId);
 int getPendingPhonePaymentsJson(const String& deviceId, String& outJsonArray);
 void dispatchPendingControllerPayments(const String& sessionId);
 #endif

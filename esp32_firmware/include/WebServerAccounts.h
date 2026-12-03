@@ -27,8 +27,8 @@ void handleApiAccountsDelete();
 // view of who is signed in on this slot (`,"acct":"...","acct_bal":N`) to the reply.
 void accountsOnHeartbeat(int slotNum, const String& deviceId, const String& tsStr, String& jsonReply);
 
-// A coin the phone confirmed: when a player is signed in on that phone, the account gets the same seconds.
-void accountsOnPhonePaymentAcked(const String& deviceId, const String& txId, int creditSeconds);
+uint16_t accountCardForPayment(const String& deviceId);
+bool savePhonePaymentCredit(size_t queueSlot, uint16_t cardId, const char* txId, int creditSeconds);
 
 // From loop(): a phone that stopped reporting for 90 s is signed out, balance as last reported.
 void accountsWatchdogLoop();

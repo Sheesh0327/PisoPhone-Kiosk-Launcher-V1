@@ -11,6 +11,7 @@
 
 #include "Config.h"
 #include "Diagnostics.h"
+#include "PaymentQueueManager.h"
 
 #include <Preferences.h>
 #include <SPIFFS.h>
@@ -24,6 +25,7 @@ static const uint32_t PRUNE_INTERVAL_MS = 3600000UL;
 
 static accounts::AccountTable* table = nullptr; // about 25 KB: on the heap, not in static RAM
 static bool dirty = false;
+static bool verifiedTemporary = false;
 static bool everPruned = false;
 static uint32_t lastSaveMs = 0;
 static uint32_t lastPruneMs = 0;
@@ -115,8 +117,25 @@ static void noteSaveFailure(const char* why) {
     }
 }
 
+static bool promoteTemporary() {
+    // Leave at least one intact copy throughout the move. Preserve the backup if main was already moved on a prior try.
+    if (SPIFFS.exists(ACCOUNTS_FILE)) {
+        if ((SPIFFS.exists(ACCOUNTS_BAK) && !SPIFFS.remove(ACCOUNTS_BAK)) ||
+            !SPIFFS.rename(ACCOUNTS_FILE, ACCOUNTS_BAK))
+            return false;
+    }
+    if (!SPIFFS.rename(ACCOUNTS_TMP, ACCOUNTS_FILE)) return false;
+    verifiedTemporary = false;
+    return true;
+}
+
 static bool saveNow() {
     if (!table) return false;
+    // A verified temporary file can be the newest recovery copy after a reboot or failed rename. Never truncate it.
+    if (verifiedTemporary && !promoteTemporary()) {
+        noteSaveFailure("could not install the previous verified temporary file");
+        return false;
+    }
     File f = SPIFFS.open(ACCOUNTS_TMP, "w");
     if (!f) {
         noteSaveFailure("cannot open the temporary file");
@@ -138,18 +157,16 @@ static bool saveNow() {
     size_t len = 0;
     uint8_t* check = readFile(ACCOUNTS_TMP, len);
     uint32_t seq = 0;
-    bool verified = check && len == written && accounts::AccountTable::peekSeq(check, len, seq);
+    bool verified = check && len == written && accounts::AccountTable::peekSeq(check, len, seq) &&
+                    seq == table->seq() && accounts::AccountTable::validChecksum(check, len);
     free(check);
     if (!verified) {
         SPIFFS.remove(ACCOUNTS_TMP);
         noteSaveFailure("read-back check failed");
         return false;
     }
-    // Keep the previous good file as the backup, then move the new one into place. SPIFFS cannot rename over an existing
-    // file, so there are moments with no main file; the loader accepts any of the three, newest first.
-    SPIFFS.remove(ACCOUNTS_BAK);
-    if (SPIFFS.exists(ACCOUNTS_FILE)) SPIFFS.rename(ACCOUNTS_FILE, ACCOUNTS_BAK);
-    if (!SPIFFS.rename(ACCOUNTS_TMP, ACCOUNTS_FILE)) {
+    verifiedTemporary = true;
+    if (!promoteTemporary()) {
         noteSaveFailure("rename failed; the verified temporary file will be used on the next boot");
         return false;
     }
@@ -201,12 +218,17 @@ void accountsBegin() {
             loaded ? paths[loadedFrom] : "", (unsigned)table->count());
     // Anything but a clean main file means the last save was cut short: write a fresh, complete set.
     if (loaded && loadedFrom != 0) dirty = true;
+    verifiedTemporary = loadedFrom == 1;
 }
 
 void accountsCommit(bool urgent) {
     if (!table) return;
     dirty = true;
     if (urgent) saveNow();
+}
+
+bool accountsFlush() {
+    return table && (!dirty || saveNow());
 }
 
 void accountsLoop() {
@@ -216,7 +238,7 @@ void accountsLoop() {
     if (nowS != 0 && (!everPruned || (uint32_t)(now - lastPruneMs) >= PRUNE_INTERVAL_MS)) {
         everPruned = true;
         lastPruneMs = now;
-        size_t removed = table->prune(nowS);
+        size_t removed = table->prune(nowS, paymentQueueMayReferenceCard);
         if (removed > 0) {
             diagLog("[ACCT] pruned %u unused accounts\n", (unsigned)removed);
             dirty = true;

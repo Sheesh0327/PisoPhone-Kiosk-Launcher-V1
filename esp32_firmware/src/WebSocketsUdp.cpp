@@ -525,7 +525,7 @@ void processWebSocketServer() {
                             Serial.printf("[⚡ WS Port 81] Rejected ACK for '%s': missing or invalid signature\n",
                                           ackTxId.c_str());
                         }
-                        if (sigValid && acknowledgePhonePayment(ackDevId, ackTxId)) {
+                        if (sigValid && acknowledgePhonePayment(ackDevId, ackTxId) == PhonePaymentAck::Settled) {
                             Serial.printf("[⚡ WS Port 81] Durable phone ACK accepted for tx_id='%s' (device: %s)\n",
                                           ackTxId.c_str(), ackDevId.c_str());
                         }

@@ -86,9 +86,9 @@ static void clearSessionCoinTx(const String& devId) {
     sessionTxCount = writeIdx;
 }
 
-static void acknowledgeSessionCoinTx(const String& txId) {
+static void acknowledgeSessionCoinTx(const String& devId, const String& txId) {
     for (int i = 0; i < sessionTxCount; i++) {
-        if (sessionTxList[i].txId == txId) {
+        if (sessionTxList[i].devId == devId && sessionTxList[i].txId == txId) {
             sessionTxList[i].acknowledged = true;
             return;
         }
@@ -339,11 +339,10 @@ void handleApiCoinslotAck() {
     if (!coinslotRequestAuthorized("ack", devId, txId)) return;
     if (!requireRestoredPaymentQueue()) return;
 
-    if (txId.length() > 0) {
-        acknowledgeSessionCoinTx(txId);
-        if (devId.length() > 0) {
-            acknowledgePhonePayment(devId, txId);
-        }
+    if (acknowledgePhonePayment(devId, txId) == PhonePaymentAck::Retry) {
+        webServer.send(503, "application/json", "{\"success\":false,\"error\":\"PAYMENT_PENDING\"}");
+        return;
     }
+    acknowledgeSessionCoinTx(devId, txId);
     webServer.send(200, "application/json", "{\"success\":true,\"tx_id\":\"" + jsonEsc(txId) + "\"}");
 }

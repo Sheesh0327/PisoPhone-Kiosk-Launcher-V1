@@ -19,6 +19,21 @@ static const uint32_t DAY = 24 * 3600;
 static const uint32_t T0 = 1000000;
 static const uint32_t BONUS = 10800; // the 3-hour starter card
 
+// Layout of the published rollback image. It removes a record if its length or PAY2 header is unfamiliar.
+struct LegacyPaymentRecord {
+    uint32_t magic;
+    char txId[64];
+    char targetId[97];
+    int pulses;
+    int creditSeconds;
+    uint8_t ownerType;
+    uint64_t timestamp;
+};
+
+static_assert(sizeof(LegacyPaymentRecord) == sizeof(PaymentRecord), "The rollback image must accept the length");
+static_assert(offsetof(LegacyPaymentRecord, timestamp) == offsetof(PaymentRecord, timestamp),
+              "The rollback image must read the same timestamp");
+
 static std::vector<uint8_t> save(AccountTable& t) {
     std::vector<uint8_t> out;
     t.serialize([&](const uint8_t* d, size_t n) { out.insert(out.end(), d, d + n); });
@@ -81,20 +96,103 @@ int main() {
     CHECK(std::string(t.find(42)->name) == "Pedro");         // refused names change nothing
     CHECK(t.setName(999, "Juan") == Result::NO_SUCH_ACCOUNT);
 
-    // ---- credits are idempotent by tx id ----
-    CHECK(t.creditSeconds(42, 600, "tx-1", T0) == Result::OK);
-    CHECK(t.creditSeconds(42, 600, "tx-1", T0) == Result::DUPLICATE_TX); // box retry
+    // ---- credits are idempotent for the transaction in each queue slot ----
+    CHECK(t.creditQueuedPayment(0, 42, 600, "tx-1", T0) == Result::OK);
+    CHECK(t.creditQueuedPayment(0, 42, 600, "tx-1", T0) == Result::DUPLICATE_TX);
     CHECK(t.find(42)->balanceSec == BONUS + 600);
-    CHECK(t.creditSeconds(42, 0xFFFFFFF0u, "tx-3", T0) == Result::OK &&
+    CHECK(t.creditQueuedPayment(1, 42, 0xFFFFFFF0u, "tx-3", T0) == Result::OK &&
           t.find(42)->balanceSec == UINT32_MAX); // saturates
+    CHECK(t.creditQueuedPayment(PAYMENT_QUEUE_SLOTS, 42, 60, "invalid-slot", T0) == Result::INTERNAL);
+    CHECK(t.creditQueuedPayment(1, 42, 60, "", T0) == Result::INTERNAL);
     CHECK(t.setBalance(42, 660, T0) == Result::OK);
-    for (int i = 0; i < 60; i++)
-        t.creditSeconds(42, 0, "filler-" + std::to_string(i), T0);
-    CHECK(t.creditSeconds(42, 5, "tx-1", T0) == Result::DUPLICATE_TX); // the ring remembers 64 ids
-    for (int i = 0; i < 70; i++)
-        t.creditSeconds(42, 0, "more-" + std::to_string(i), T0);
-    CHECK(t.creditSeconds(42, 5, "tx-1", T0) == Result::OK);
-    CHECK(t.setBalance(42, 660, T0) == Result::OK);
+
+    // ---- an ACK settles the enqueued card even after sign-out, a swap and reboot ----
+    {
+        AccountTable players;
+        CHECK(scan(players, 10, 1, T0) == Result::OK);
+        PaymentRecord payment{};
+        payment.magic = PAYMENT_RECORD_MAGIC;
+        strcpy(payment.txId, "tx-card-10");
+        strcpy(payment.targetId, "paired-phone");
+        payment.pulses = 1;
+        payment.creditSeconds = 60;
+        payment.ownerType = 1;
+        payment.timestamp = T0 * 1000ULL;
+        payment.captureCard((uint16_t)players.findBySlot(1)->id);
+        CHECK(players.setBalance(10, 0, T0) == Result::OK);
+        CHECK(players.signOut(10, T0) == Result::OK);
+        CHECK(scan(players, 11, 1, T0) == Result::OK);
+        CHECK(players.redeemCard(12, 0, T0, first) == Result::OK);
+        CHECK(players.prune(T0 + 31 * DAY, [](uint32_t id) { return id == 10; }) == 1);
+        CHECK(players.find(10) != nullptr && players.find(12) == nullptr);
+        std::vector<uint8_t> snapshot = save(players);
+        char persistedQueue[sizeof(payment)];
+        memcpy(persistedQueue, &payment, sizeof(payment));
+
+        // Rollback must see the original PAY2 magic and values. The marker is beyond the transaction ID's terminator.
+        LegacyPaymentRecord legacy{};
+        memcpy(&legacy, persistedQueue, sizeof(legacy));
+        CHECK(legacy.magic == 0x50415932UL && legacy.ownerType == 1 && legacy.pulses == 1);
+        CHECK(strcmp(legacy.txId, "tx-card-10") == 0 && strcmp(legacy.targetId, "paired-phone") == 0);
+        CHECK(legacy.creditSeconds == 60 && legacy.timestamp == T0 * 1000ULL);
+        memset(&payment, 0, sizeof(payment));
+        memcpy(&payment, persistedQueue, sizeof(payment));
+        CHECK(players.deserialize(snapshot.data(), snapshot.size()));
+
+        int saveAttempts = 0;
+        int eraseAttempts = 0;
+        bool canSave = false;
+        bool canErase = false;
+        bool queued = true;
+        auto saveCredit = [&](uint16_t cardId, const char* txId, int seconds) {
+            ++saveAttempts;
+            CHECK(cardId == 10 && txId == std::string("tx-card-10") && seconds == 60);
+            Result applied = players.creditQueuedPayment(0, cardId, (uint32_t)seconds, txId, T0);
+            CHECK(applied == Result::OK || applied == Result::DUPLICATE_TX);
+            if (canSave) snapshot = save(players);
+            return canSave;
+        };
+        auto erase = [&] {
+            ++eraseAttempts;
+            if (canErase) queued = false;
+            return canErase;
+        };
+        CHECK(settlePhonePayment(payment, false, saveCredit, erase) == PhonePaymentAck::Retry);
+        CHECK(saveAttempts == 0 && eraseAttempts == 0);
+        CHECK(settlePhonePayment(payment, true, saveCredit, erase) == PhonePaymentAck::Retry);
+        CHECK(settlePhonePayment(payment, true, saveCredit, erase) == PhonePaymentAck::Retry);
+        CHECK(queued && saveAttempts == 2 && eraseAttempts == 0);
+        CHECK(players.find(10)->balanceSec == 60 && players.find(11)->balanceSec == BONUS);
+
+        // Power loss before a successful save reloads the older balance; retry must credit it again.
+        CHECK(players.deserialize(snapshot.data(), snapshot.size()));
+        CHECK(players.find(10)->balanceSec == 0);
+        canSave = true;
+        CHECK(settlePhonePayment(payment, true, saveCredit, erase) == PhonePaymentAck::Retry);
+        CHECK(queued && eraseAttempts == 1);
+
+        // A later credit can reuse another slot indefinitely while this slot is waiting to be erased.
+        for (size_t i = 0; i <= TX_RING; i++) {
+            CHECK(players.creditQueuedPayment(1, 11, 1, "other-" + std::to_string(i), T0) == Result::OK);
+        }
+        snapshot = save(players);
+        CHECK(players.deserialize(snapshot.data(), snapshot.size()));
+        canErase = true;
+        CHECK(settlePhonePayment(payment, true, saveCredit, erase) == PhonePaymentAck::Settled);
+        CHECK(!queued && saveAttempts == 4 && eraseAttempts == 2);
+        CHECK(players.find(10)->balanceSec == 60 && players.find(11)->balanceSec == BONUS + TX_RING + 1);
+
+        // New anonymous records and legacy records both bypass the card save, even with a card now in the slot.
+        payment.captureCard(0);
+        CHECK(payment.hasCardAttribution());
+        CHECK(settlePhonePayment(payment, true, saveCredit, erase) == PhonePaymentAck::Settled);
+        payment.txId[PaymentRecord::CARD_MARKER_INDEX] = '\0';
+        payment.cardId = 11; // arbitrary PAY2 padding that looks like a card number
+        CHECK(!payment.hasCardAttribution());
+        CHECK(settlePhonePayment(payment, true, saveCredit, erase) == PhonePaymentAck::Settled);
+        CHECK(saveAttempts == 4 && eraseAttempts == 4);
+        CHECK(players.creditQueuedPayment(0, 11, 60, "new-slot-0", T0) == Result::OK);
+    }
 
     // ---- a phone can lower the balance but never raise it ----
     CHECK(t.reportRemaining(42, 3, 500, T0 + 5) == Result::OK && t.find(42)->balanceSec == 500);
@@ -198,7 +296,7 @@ int main() {
         AccountTable a;
         scan(a, 7, 2, T0 + 1);
         a.setName(7, "Carol");
-        a.creditSeconds(7, 1234, "c1", T0);
+        a.creditQueuedPayment(0, 7, 1234, "c1", T0);
         scan(a, 9, 1, T0);
         a.signOut(9, T0);
         std::vector<uint8_t> img = save(a);
@@ -210,7 +308,7 @@ int main() {
         CHECK(b.find(7)->balanceSec == BONUS + 1234 && b.find(7)->signedInSlot == 2 &&
               std::string(b.find(7)->name) == "Carol");
         CHECK(b.find(9)->signedInSlot == 0 && b.find(9)->name[0] == 0);
-        CHECK(b.creditSeconds(7, 9, "c1", T0) == Result::DUPLICATE_TX); // the tx ring survived
+        CHECK(b.creditQueuedPayment(0, 7, 9, "c1", T0) == Result::DUPLICATE_TX);
         CHECK(b.isRedeemed(7) && b.isRedeemed(9) && !b.isRedeemed(8));
 
         // Every possible cut-off point (a power cut part way through a write) is refused and changes nothing.
@@ -259,7 +357,7 @@ int main() {
             scan(src, i * 100, 1, T0);
             src.signOut(i * 100, T0);
             src.setName(i * 100, "player" + std::to_string(i));
-            src.creditSeconds(i * 100, 60 + i, "fz" + std::to_string(i), T0);
+            src.creditQueuedPayment(i, i * 100, 60 + i, "fz" + std::to_string(i), T0);
         }
         std::vector<uint8_t> good = save(src);
         uint32_t rng = 12345;
