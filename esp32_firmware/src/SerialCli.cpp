@@ -33,6 +33,10 @@ static void answerHello() {
 // Saves the shop's Wi-Fi and the admin password, then restarts so the box joins that Wi-Fi. Box and phones share one Wi-Fi.
 // Accepted by a box that was never set up, and by one that was set up this way but never got an address and has no payment.
 static void applySetup(const String& rest) {
+    if (!isPaymentQueueRestored()) {
+        Serial.println("PISO-SETUP-ERR busy");
+        return;
+    }
     if (!provision::acceptsSetup(currentSetupState())) {
         Serial.println("PISO-SETUP-ERR already-set-up");
         return;

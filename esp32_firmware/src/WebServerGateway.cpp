@@ -16,6 +16,7 @@
 #include "GatewayCoinslot.h"
 #include "GatewayEvent.h"
 #include "InputSafety.h"
+#include "PaymentQueueManager.h"
 #include "WebServerAuth.h"
 #include "WebServerModule.h"
 #include "RevenueVault.h"
@@ -56,6 +57,10 @@ static String authorizedSession(const char* action) {
             updateMasterTime((uint64_t)ts * 1000ULL, "GATEWAY_ROUTER");
             vaultAnchorTime(ts);
         }
+    }
+    if (!isPaymentQueueRestored()) {
+        sendError(503, "STORAGE_UNAVAILABLE");
+        return "";
     }
     return session;
 }

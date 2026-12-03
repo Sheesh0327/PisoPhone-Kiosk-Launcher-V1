@@ -192,7 +192,9 @@ static void handleApiStatus() {
     json += "},";
     json += "\"coin_slot\":{";
     json += "\"state\":\"" + String(slotStateLabel(getCoinSlotState())) + "\",";
-    json += "\"pending_sessions\":" + String(getPendingPaymentCount()) + ",";
+    bool restored = isPaymentQueueRestored();
+    if (restored) json += "\"pending_sessions\":" + String(getPendingPaymentCount()) + ",";
+    json += "\"storage_restored\":" + String(restored ? "true" : "false") + ",";
     json += "\"storage_ready\":" + String(isPaymentStorageReady() ? "true" : "false");
     json += "}";
     json += "}";
@@ -221,6 +223,10 @@ static String authorizedSession(const char* action) {
         if (ts >= 1700000000UL) {
             updateMasterTime((uint64_t)ts * 1000ULL, "GATEWAY_ROUTER");
         }
+    }
+    if (!isPaymentQueueRestored()) {
+        sendError(503, "STORAGE_UNAVAILABLE");
+        return "";
     }
     return session;
 }
@@ -487,6 +493,12 @@ void setupWebServer() {
                 "{\"status\":\"error\",\"message\":\"Coin slot is currently active or draining. Manual relay override rejected.\"}");
             return;
         }
+        bool state = webServer.arg("state") == "1" || webServer.arg("state") == "true";
+        if (state && !isPaymentQueueRestored()) {
+            webServer.send(503, "application/json",
+                           "{\"status\":\"error\",\"message\":\"Payment storage is unavailable.\"}");
+            return;
+        }
         bool hasInvert = webServer.hasArg("invert");
         if (hasInvert) {
             prefs.begin(NVS_NAMESPACE, false);
@@ -495,7 +507,6 @@ void setupWebServer() {
             prefs.end();
         }
         if (webServer.hasArg("state")) {
-            bool state = (webServer.arg("state") == "1" || webServer.arg("state") == "true");
             relayManualTest(state);
             webServer.send(200, "application/json",
                            "{\"status\":\"ok\",\"relay_pin\":" + String(relayPin) + ",\"state\":" +

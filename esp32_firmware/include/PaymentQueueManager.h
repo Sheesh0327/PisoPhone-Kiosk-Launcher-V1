@@ -22,8 +22,11 @@ bool enqueuePendingPayment(const String& txId, const String& targetId, int pulse
 bool acknowledgeControllerPayment(const String& sessionId, const String& txId);
 #endif
 bool isPaymentQueueFull();
+// True after every persisted slot was read successfully. A later write failure leaves the snapshot valid.
+bool isPaymentQueueRestored();
 bool isPaymentStorageReady();
 bool hasUnpersistedPayments();
+// -1 while the boot scan is incomplete.
 int getPendingPaymentCount();
 bool canPerformRebootOrOta();
 // pulses that arrived while no session owned the slot: written to the orphan ledger so the operator can see them
@@ -42,7 +45,7 @@ int acknowledgeGatewayPayments(const String& targetId);
 #endif
 // Removes every queued payment. Each is written to the orphaned-payments ledger first (`recordOrphans`, always except for the
 // owner's full wipe, which starts a new ledger); returns how many were removed, or -1 when the ledger could not be written and
-// nothing was changed.
+// nothing was changed. Also refused (-1) until the boot scan completes.
 int clearPaymentQueue(bool recordOrphans = true);
 
 #endif // PAYMENT_QUEUE_MANAGER_H
