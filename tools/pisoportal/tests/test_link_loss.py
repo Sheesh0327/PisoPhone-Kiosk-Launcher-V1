@@ -9,6 +9,7 @@ from harness import *
 env = Env(offset=80, COIN_DRAIN_SECONDS="3", HYPER_TIERS="2:44")
 MAC = "aa:bb:cc:00:00:01"
 VOUCHER_MAC = "aa:bb:cc:00:00:02"
+RECOVERY_MAC = "aa:bb:cc:00:00:03"
 
 
 def minutes_of(mac):
@@ -84,6 +85,43 @@ try:
     check(wait_until(lambda: os.listdir(f"{env.data}/open") == [], 10), "recovery acknowledges the complete voucher payment")
     check(open(batches).read().count("\n") == 1 and env.revenue().count(",vbuy,") == 1, "one voucher and one revenue entry")
     c.close()
+
+    # ---- 4. the ledger write fails after access was recorded; a restart finishes the sale before retrying ACK -----------------------------
+    open(env.boxlog, "w").close()
+    env.nds_client(RECOVERY_MAC)
+    env.set_box(busy=False, coins_at=[0.3], ack_fail=True)
+    revenue_path = f"{env.data}/revenue.csv"
+    old_revenue = env.revenue()
+    os.rename(revenue_path, revenue_path + ".saved")
+    os.mkdir(revenue_path)
+
+    d = Cust("127.0.0.3", port=env.PP, reset=True)
+    d.wait_state("idle", 5)
+    d.send({"t": "start", "plan": "hyper"})
+    check(d.wait(lambda m: m.get("s") == "armed" and m.get("pulses", 0) == 1, 10) is not None, "the recovery test takes a coin")
+    d.send({"t": "done"})
+    failure = d.wait_state("error", 20)
+    check(failure is not None and failure.get("e") == "ROLL_WRITE", f"the ledger failure holds the settlement: {failure}")
+    check(os.path.isfile(f"{env.data}/payment.pending") and minutes_of(RECOVERY_MAC) == 6, "the journal and the first credit are on disk")
+    check(not any(l.startswith("ack ") for l in env.boxlines()), "the box is still holding the payment")
+    arms = sum(l.startswith("arm ") for l in env.boxlines())
+    d.mark()
+    d.send({"t": "start", "plan": "hyper"})
+    check(d.wait(lambda m: m.get("e") == "ACK_PENDING", 10) is not None, "another sale waits while settlement is incomplete")
+    check(sum(l.startswith("arm ") for l in env.boxlines()) == arms, "the incomplete settlement cannot be overtaken")
+    env.stop()
+    d.close()
+    os.rmdir(revenue_path)
+    os.rename(revenue_path + ".saved", revenue_path)
+    check(env.start(), "the router restarts")
+    check(wait_until(lambda: any(l.startswith("ack ") for l in env.boxlines()), 15), "recovery retries ACK after the repaired ledger write")
+    row = env.revenue()[len(old_revenue):]
+    check(row.count("\n") == 1 and ",hyper,1,6,new," in row and minutes_of(RECOVERY_MAC) == 6, "an ACK failure still leaves one credit and one revenue row")
+    env.stop()
+    env.set_box(busy=False, coins_at=[0.3])
+    check(env.start(), "the router restarts again with ACK available")
+    check(wait_until(lambda: os.listdir(f"{env.data}/open") == [], 15), "the box is acknowledged and the payment marker is cleared")
+    check(env.revenue() == old_revenue + row and minutes_of(RECOVERY_MAC) == 6, "the retried ACK never reapplies the sale")
 finally:
     env.close()
 finish()
