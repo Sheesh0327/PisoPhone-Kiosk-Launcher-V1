@@ -163,12 +163,16 @@ impl Pricing {
 
 /// The most minutes obtainable for that many pesos.
 pub fn minutes_for(pr: &Pricing, plan: Plan, pesos: u32) -> u32 {
-    let t = pr.table(plan);
+    minutes_for_table(&pr.table(plan), pesos)
+}
+
+/// Price a payment against the effective table saved when its window opened.
+pub fn minutes_for_table(table: &[(u32, u32)], pesos: u32) -> u32 {
     // the table grows with the amount: never for an amount no coin window can hold (see core::MAX_PULSES)
     let n = pesos.min(crate::core::MAX_PULSES) as usize;
     let mut best = vec![0u32; n + 1];
     for x in 1..=n {
-        for &(c, m) in &t {
+        for &(c, m) in table {
             let c = c as usize;
             if c > 0 && c <= x && best[x - c].saturating_add(m) > best[x] {
                 best[x] = best[x - c].saturating_add(m);

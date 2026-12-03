@@ -6,8 +6,9 @@
 import os, time
 from harness import *
 
-env = Env(offset=80, COIN_DRAIN_SECONDS="3")
+env = Env(offset=80, COIN_DRAIN_SECONDS="3", HYPER_TIERS="2:44")
 MAC = "aa:bb:cc:00:00:01"
+VOUCHER_MAC = "aa:bb:cc:00:00:02"
 
 
 def minutes_of(mac):
@@ -56,11 +57,33 @@ try:
     env.set_box(busy=False, coins_at=[0.5], events=True, extra=1)   # the link is back
     check(wait_until(lambda: any(l.startswith("ack ") for l in env.boxlines()), 15), "recovery acknowledges the box once it is idle")
     late = minutes_of(MAC)
-    check(late > paid_one, f"after crediting the late coin first ({paid_one} -> {late} minutes)")
+    check(late - paid_one == 38, f"the late coin qualifies the whole window for its 44-minute tier ({paid_one} -> {late})")
     time.sleep(3)
     check(minutes_of(MAC) == late, "once")
     check("late coins" in env.log_text(), "and the log says so")
     b.close()
+
+    # ---- 3. an incomplete voucher count stays open until all the coins can fund one voucher -----------------------------------------------
+    open(env.boxlog, "w").close()
+    env.nds_client(VOUCHER_MAC)
+    env.set_box(busy=False, coins_at=[0.5], events=True)
+    c = Cust("127.0.0.2", port=env.PP, reset=True)
+    c.wait_state("idle", 5)
+    c.send({"t": "start", "plan": "hyper", "mode": "voucher"})
+    check(c.wait(lambda m: m.get("s") == "armed" and m.get("pulses", 0) == 1, 10) is not None, "the router saw one voucher coin")
+    env.set_box(busy=False, coins_at=[0.5], events=True, drop_events=True, status_fail=True, extra=1)
+    pending = c.wait_state("error", 25)
+    check(pending is not None and pending.get("e") == "ACK_PENDING", f"the voucher awaits the final count: {pending}")
+    batches = f"{env.data}/voucher_batches.txt"
+    check(not os.path.exists(batches), "no partial voucher is issued")
+    check(not any(l.startswith("ack ") for l in env.boxlines()), "no coins are acknowledged yet")
+    env.set_box(busy=False, coins_at=[0.5], events=True, extra=1)
+    check(wait_until(lambda: ",hyper,2,44,vbuy," in env.revenue(), 15), "both coins buy a single 44-minute voucher")
+    final = c.wait_state("final", 10)
+    check(final is not None and final.get("minutes") == 44 and "vcode" in final, f"the buyer receives the recovered voucher: {final}")
+    check(wait_until(lambda: os.listdir(f"{env.data}/open") == [], 10), "recovery acknowledges the complete voucher payment")
+    check(open(batches).read().count("\n") == 1 and env.revenue().count(",vbuy,") == 1, "one voucher and one revenue entry")
+    c.close()
 finally:
     env.close()
 finish()

@@ -5,7 +5,7 @@ use crate::boxlink::{parse_event, BoxLink};
 use crate::config::Config;
 use crate::ledger;
 use crate::nds::Nds;
-use crate::pricing::{minutes_for, rates, Plan, Pricing};
+use crate::pricing::{format_tier_list, minutes_for, minutes_for_table, rates, Plan, Pricing};
 use crate::roll::{self, MintError};
 use crate::util::{jget, jget_u64, json_esc, now_secs, random_hex};
 use crate::voucher::Mine;
@@ -78,6 +78,9 @@ pub enum View {
         voucher: Option<(String, u64)>,
     },
     Empty,
+    PendingVoucher {
+        sid: String,
+    },
     Error(String),
     Busy(u64),
     Cooldown(u64),
@@ -161,6 +164,7 @@ impl View {
                 }
             ),
             View::Empty => "{\"t\":\"state\",\"s\":\"empty\"}".to_string(),
+            View::PendingVoucher { .. } => "{\"t\":\"state\",\"s\":\"error\",\"e\":\"ACK_PENDING\"}".to_string(),
             View::Error(e) => format!("{{\"t\":\"state\",\"s\":\"error\",\"e\":\"{}\"}}", json_esc(e)),
             View::Busy(r) => format!("{{\"t\":\"state\",\"s\":\"busy\",\"retry\":{}}}", r),
             View::Cooldown(r) => format!("{{\"t\":\"state\",\"s\":\"cooldown\",\"retry\":{}}}", r),
@@ -176,6 +180,53 @@ enum WState {
     Starting,
     Armed,
     Closing,
+}
+
+struct OpenPayment<'a> {
+    mac: &'a str,
+    plan: Plan,
+    wid: &'a str,
+    forfeit: bool,
+    voucher: bool,
+    /// The effective table includes HyperSpeed's pro-rata price. Old records have no quote.
+    table: Option<Vec<(u32, u32)>>,
+}
+
+impl<'a> OpenPayment<'a> {
+    fn parse(text: &'a str) -> Option<Self> {
+        let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+        let mut fields = lines.next()?.split_whitespace();
+        let mac = fields.next()?;
+        let plan = Plan::parse(fields.next()?)?;
+        let wid = fields.next()?;
+        let forfeit = fields.next() == Some("1");
+        let voucher = fields.next() == Some("1");
+        let mut table = None;
+        if let Some(line) = lines.next() {
+            let tiers = line.strip_prefix("pricing-v1 ")?;
+            // Recover the same numeric tiers accepted by the settings file, including manually configured tiers.
+            table = Some(
+                tiers
+                    .split_whitespace()
+                    .map(|tier| {
+                        let (pesos, minutes) = tier.split_once(':')?;
+                        Some((pesos.parse().ok()?, minutes.parse().ok()?))
+                    })
+                    .collect::<Option<_>>()?,
+            );
+        }
+        if fields.next().is_some() || lines.next().is_some() {
+            return None;
+        }
+        Some(Self { mac, plan, wid, forfeit, voucher, table })
+    }
+
+    fn minutes_due(&self, current: &Pricing, total: u32, credited: u32) -> u32 {
+        match &self.table {
+            Some(table) => minutes_for_table(table, total).saturating_sub(minutes_for_table(table, credited)),
+            None => minutes_for(current, self.plan, total.saturating_sub(credited)),
+        }
+    }
 }
 
 struct Window {
@@ -990,6 +1041,13 @@ impl Core {
         }) else {
             return;
         };
+        // Persist the quote and the customer-to-window mapping before the acceptor can take a coin.
+        let payment = OpenPayment { mac: &mac, plan, wid: &wid, forfeit, voucher, table: Some(pricing.table(plan)) };
+        if let Err(e) = self.note_open(sid, &payment) {
+            log!("window {} recovery record could not be saved: {}", &sid[..8], e);
+            self.finish_window(sid, View::Error("ROLL_WRITE".into()), None);
+            return;
+        }
         let cfg = &self.cfg;
         let evx = self.evx(&wid);
         let t_arm = Instant::now();
@@ -998,11 +1056,22 @@ impl Core {
             Ok(b) if BoxLink::is_success(&b) => b,
             Ok(b) => {
                 let e = jget(&b, "error");
+                if e.is_empty() {
+                    let _ = self.box_.call(sid, "release", "");
+                } else {
+                    let _ = fs::remove_file(self.open_file(sid));
+                }
                 log!("window {} could not arm: {}", &sid[..8], if e.is_empty() { "NO_ANSWER" } else { &e });
                 self.finish_window(sid, View::Error(if e.is_empty() { "NO_ANSWER".into() } else { e }), None);
                 return;
             }
             Err(e) => {
+                // A missing challenge means no arm was sent. An invalid or lost answer can follow a successful arm.
+                if e == "NO_NONCE" {
+                    let _ = fs::remove_file(self.open_file(sid));
+                } else {
+                    let _ = self.box_.call(sid, "release", "");
+                }
                 log!("window {} could not arm: {}", &sid[..8], e);
                 self.finish_window(sid, View::Error("NO_ANSWER".into()), None);
                 return;
@@ -1032,9 +1101,6 @@ impl Core {
             }
         });
         log!("timing {} armed events={} in {} ms", &sid[..8], events, t_arm.elapsed().as_millis());
-        // AO-11: the record goes to flash now, while the box is armed, not when the first coin is seen. A kill or power cut between
-        // the box counting a coin and the router noticing it used to leave that coin on the box with nothing to recover it.
-        self.note_open(sid, &mac, plan, &wid, forfeit, voucher);
         let mut last = first;
         let mut noted = false;
         let poll = Duration::from_millis(if events { cfg.poll_ms } else { 250 });
@@ -1064,7 +1130,6 @@ impl Core {
             }
             if pulses > 0 && !noted {
                 noted = true;
-                self.note_open(sid, &mac, plan, &wid, forfeit, voucher);
                 log!("timing {} first coin pulses={} at={} ms", &sid[..8], pulses, t_arm.elapsed().as_millis());
             }
             if pulses > last {
@@ -1118,11 +1183,6 @@ impl Core {
                     }
                 }
             }
-            // a coin counted only now must still survive a restart
-            if !noted && self.cur(sid).is_some_and(|c| c.0 > 0) {
-                noted = true;
-                self.note_open(sid, &mac, plan, &wid, forfeit, voucher);
-            }
             if ended || idle {
                 drained = true;
                 break;
@@ -1139,9 +1199,6 @@ impl Core {
             if !drained {
                 // The box's link was lost: it may have counted coins the router never saw. The window is kept for recovery, which
                 // credits whatever the box holds once it answers (it used to be closed as empty, and those coins were never credited).
-                if !noted {
-                    self.note_open(sid, &mac, plan, &wid, forfeit, voucher);
-                }
                 log!("window {} closed with no coins seen and no answer from the box: left for recovery", &sid[..8]);
                 self.finish_window(sid, View::Empty, None);
                 return;
@@ -1149,6 +1206,11 @@ impl Core {
             log!("window {} closed with no coins", &sid[..8]);
             let _ = fs::remove_file(self.open_file(sid)); // nothing to recover: the box held no coin for it
             self.finish_window(sid, View::Empty, Some(false));
+            return;
+        }
+        if voucher && !drained {
+            // A voucher is issued once. Wait for the final count so it also includes coins still in flight.
+            self.finish_window(sid, View::PendingVoucher { sid: sid.into() }, Some(true));
             return;
         }
         let view = if voucher {
@@ -1207,19 +1269,14 @@ impl Core {
         format!("{}/{}", self.cfg.open_dir(), sid)
     }
 
-    /// A window leaves a record on flash from the moment the box is armed, kept until the box is acknowledged (or the window ends with
-    /// no coin at all): if the router restarts mid-window, recovery credits what the box holds. Nothing is granted yet. Written once.
-    fn note_open(&self, sid: &str, mac: &str, plan: Plan, wid: &str, forfeit: bool, voucher: bool) {
-        if std::path::Path::new(&self.open_file(sid)).exists() {
-            return;
+    /// Save the recovery record before arming. Keep the first line readable by older router versions.
+    fn note_open(&self, sid: &str, payment: &OpenPayment<'_>) -> std::io::Result<()> {
+        let mut text =
+            format!("{} {} {} {} {}\n", payment.mac, payment.plan.as_str(), payment.wid, payment.forfeit as u8, payment.voucher as u8);
+        if let Some(table) = &payment.table {
+            text.push_str(&format!("pricing-v1 {}\n", format_tier_list(table)));
         }
-        let _ = fs::create_dir_all(self.cfg.open_dir());
-        // (records of earlier releases have four fields: no voucher). Flushed to flash: a power cut right after a coin must not lose it.
-        if let Err(e) =
-            write_synced(&self.open_file(sid), &format!("{} {} {} {} {}\n", mac, plan.as_str(), wid, forfeit as u8, voucher as u8))
-        {
-            log!("window {} could not be noted on flash: {}", &sid[..8], e);
-        }
+        crate::util::write_atomic(&self.open_file(sid), text.as_bytes())
     }
 
     fn ack(&self, sid: &str) -> bool {
@@ -1316,7 +1373,7 @@ impl Core {
                         log!("could not write the revenue ledger: {}", e);
                     }
                 }
-                if let Err(e) = write_synced(&format!("{}.rec", self.open_file(sid)), "recorded\n") {
+                if let Err(e) = crate::util::write_atomic(&format!("{}.rec", self.open_file(sid)), b"recorded\n") {
                     log!("window {} made its voucher, but its marker could not be written: {}", &sid[..8], e);
                 }
                 Ok((v.code, v.batch.expires))
@@ -1339,6 +1396,7 @@ impl Core {
         pulses: u32,
         minutes: u32,
         now: u64,
+        credited: u32,
     ) -> Result<(), View> {
         let (down, up) = rates(&self.pricing(), plan);
         match roll::mint(&self.cfg.roll_path(), now, mac, wid, plan, pulses, minutes, up, down, forfeit) {
@@ -1349,7 +1407,8 @@ impl Core {
                     }
                 }
                 // the pesos credited, so recovery can tell coins the box counted after the router stopped looking
-                if let Err(e) = write_synced(&format!("{}.rec", self.open_file(sid)), &format!("recorded {}\n", pulses)) {
+                let marker = format!("recorded {}\n", credited + pulses);
+                if let Err(e) = crate::util::write_atomic(&format!("{}.rec", self.open_file(sid)), marker.as_bytes()) {
                     log!("window {} recorded, but its marker could not be written: {}", &sid[..8], e);
                 }
                 Ok(())
@@ -1380,16 +1439,27 @@ impl Core {
     ) -> Result<(roll::Session, bool), View> {
         let _g = self.files.lock().unwrap();
         let was_paused = roll::peek_state(&self.cfg.roll_path(), now, mac).is_some_and(|p| p.paused);
-        self.record_locked(sid, mac, plan, wid, forfeit, pulses, minutes, now)?;
+        self.record_locked(sid, mac, plan, wid, forfeit, pulses, minutes, now, 0)?;
         let s = roll::session(&self.cfg.roll_path(), now, mac).ok_or_else(|| View::Error("NO_SESSION".into()))?;
         Ok((s, was_paused))
     }
 
     /// Record a closed window on the roll and the ledger (once: the same window id never credits twice).
     #[allow(clippy::too_many_arguments)]
-    fn record(&self, sid: &str, mac: &str, plan: Plan, wid: &str, forfeit: bool, pulses: u32, minutes: u32, now: u64) -> Result<(), View> {
+    fn record(
+        &self,
+        sid: &str,
+        mac: &str,
+        plan: Plan,
+        wid: &str,
+        forfeit: bool,
+        pulses: u32,
+        minutes: u32,
+        now: u64,
+        credited: u32,
+    ) -> Result<(), View> {
         let _g = self.files.lock().unwrap();
-        self.record_locked(sid, mac, plan, wid, forfeit, pulses, minutes, now)
+        self.record_locked(sid, mac, plan, wid, forfeit, pulses, minutes, now, credited)
     }
 
     fn ack_and_clear(&self, sid: &str) -> bool {
@@ -1451,13 +1521,11 @@ impl Core {
                 continue;
             }
             let Ok(text) = fs::read_to_string(self.open_file(&sid)) else { continue };
-            let f: Vec<&str> = text.split_whitespace().collect();
-            let (Some(mac), Some(plan), Some(wid)) = (f.first(), f.get(1).and_then(|p| Plan::parse(p)), f.get(2)) else {
-                let _ = fs::remove_file(self.open_file(&sid));
+            let Some(payment) = OpenPayment::parse(&text) else {
+                log!("recover: window {} has an unreadable payment record; left for the owner", &sid[..8]);
                 continue;
             };
-            let forfeit = f.get(3) == Some(&"1");
-            let voucher = f.get(4) == Some(&"1");
+            let (mac, plan, wid) = (payment.mac, payment.plan, payment.wid);
             let st = match self.box_.call(&sid, "status", "") {
                 Ok(b) if BoxLink::is_success(&b) => b,
                 _ => {
@@ -1483,14 +1551,24 @@ impl Core {
                 continue;
             }
             if pulses > 0 {
-                let minutes = minutes_for(&self.pricing(), plan, pulses);
-                if voucher {
+                let minutes = payment.minutes_due(&self.pricing(), pulses, 0);
+                if payment.voucher {
                     match self.record_voucher(&sid, mac, plan, wid, pulses, minutes, now_secs()) {
-                        Ok(_) => log!("recover: window {} made its voucher ({} coins, {} min) after a restart", &sid[..8], pulses, minutes),
+                        Ok(voucher) => {
+                            log!("recover: window {} made its voucher ({} coins, {} min)", &sid[..8], pulses, minutes);
+                            let mut st = self.st.lock().unwrap();
+                            if let Some((at, view @ View::PendingVoucher { .. })) = st.results.get_mut(mac) {
+                                if matches!(view, View::PendingVoucher { sid: pending } if *pending == sid) {
+                                    *at = now_secs();
+                                    *view = View::Final { plan, pulses, minutes, left: 0, online: false, voucher: Some(voucher) };
+                                    self.bump(&mut st);
+                                }
+                            }
+                        }
                         Err(_) => continue,
                     }
                 } else {
-                    match self.record(&sid, mac, plan, wid, forfeit, pulses, minutes, now_secs()) {
+                    match self.record(&sid, mac, plan, wid, payment.forfeit, pulses, minutes, now_secs(), 0) {
                         Ok(()) => log!("recover: window {} credited ({} coins, {} min) after a restart", &sid[..8], pulses, minutes),
                         Err(_) => continue,
                     }
@@ -1524,15 +1602,13 @@ impl Core {
             let late = boxed.saturating_sub(recorded);
             if late > 0 && boxed <= MAX_PULSES {
                 let opened = fs::read_to_string(self.open_file(sid)).unwrap_or_default();
-                let f: Vec<&str> = opened.split_whitespace().collect();
-                match (f.first(), f.get(1).and_then(|p| Plan::parse(p)), f.get(2), f.get(4) == Some(&"1")) {
-                    (Some(mac), Some(plan), Some(wid), false) => {
-                        let minutes = minutes_for(&self.pricing(), plan, late);
+                match OpenPayment::parse(&opened) {
+                    Some(payment) if !payment.voucher => {
+                        let (mac, plan, wid) = (payment.mac, payment.plan, payment.wid);
+                        let minutes = payment.minutes_due(&self.pricing(), boxed, recorded);
                         let late_wid = late_wid(wid, boxed);
-                        match self.record(sid, mac, plan, &late_wid, false, late, minutes, now_secs()) {
+                        match self.record(sid, mac, plan, &late_wid, false, late, minutes, now_secs(), recorded) {
                             Ok(()) => {
-                                // the marker now says every coin is credited: a failed acknowledgement below must not credit them twice
-                                let _ = write_synced(&format!("{}.rec", self.open_file(sid)), &format!("recorded {}\n", boxed));
                                 log!("recover: window {} credited {} late coins ({} min) to {}", &sid[..8], late, minutes, mac);
                                 let now = now_secs();
                                 let (active, paused) = {
@@ -1558,7 +1634,10 @@ impl Core {
                             }
                         }
                     }
-                    _ => log!("recover: window {} has {} late coins that cannot be credited (voucher or no record)", &sid[..8], late),
+                    _ => {
+                        log!("recover: window {} has {} late coins with no usable payment record; left for the owner", &sid[..8], late);
+                        return;
+                    }
                 }
             }
         }
@@ -1720,20 +1799,6 @@ pub fn run_event_listener(core: Arc<Core>) {
 /// late round of the same window (more coins, a different total) is a new payment and not taken for the first one again (RT-07).
 fn late_wid(wid: &str, boxed: u32) -> String {
     format!("{}L{}", wid, boxed)
-}
-
-/// Write a small record and make sure it is on the flash (the file, then its folder) before saying so.
-fn write_synced(path: &str, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut f = fs::File::create(path)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    if let Some(dir) = std::path::Path::new(path).parent() {
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2177,5 +2242,23 @@ mod tests {
         let calls = fs::read_to_string(&log_file).unwrap();
         assert!(calls.contains(&format!("deauth {}", MAC_A)), "expected deauth in log: {}", calls);
         let _ = fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn recovery_uses_the_saved_tiers_for_the_whole_window() {
+        let current = Pricing::from_config(&Config::from_map(HashMap::new()));
+        let payment = OpenPayment::parse("aa:bb:cc:00:00:01 hyper wid 0 1\npricing-v1 1:6 3:50\n").unwrap();
+        assert!(payment.voucher);
+        assert_eq!(payment.minutes_due(&current, 3, 0), 50);
+        assert_eq!(payment.minutes_due(&current, 3, 2), 38);
+
+        for flags in ["0", "0 0"] {
+            let text = format!("aa:bb:cc:00:00:01 hyper wid {flags}\n");
+            let legacy = OpenPayment::parse(&text).unwrap();
+            assert!(!legacy.voucher);
+            assert_eq!(legacy.minutes_due(&current, 3, 0), 18);
+            assert_eq!(legacy.minutes_due(&current, 3, 2), 6);
+        }
+        assert!(OpenPayment::parse("aa:bb:cc:00:00:01 hyper wid 0 1\npricing-v1 1:6 3:\n").is_none());
+        assert!(OpenPayment::parse("aa:bb:cc:00:00:01 hyper wid 0 1\npricing-v2 1:6\n").is_none());
     }
 }
