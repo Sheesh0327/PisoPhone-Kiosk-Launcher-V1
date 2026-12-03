@@ -25,10 +25,7 @@ static const size_t MAX_ACCOUNTS = 600;
 static const uint32_t MAX_ID = 65535;
 static const size_t NAME_LEN = 16;
 static const size_t TX_RING = 64;
-static_assert(PAYMENT_QUEUE_SLOTS < TX_RING, "Each queue slot needs a persisted credit receipt");
-static const size_t SESSION_SLOTS = TX_RING - PAYMENT_QUEUE_SLOTS - 1;
-static const uint64_t SESSION_TABLE_TAG = 0x5041434353455353ULL; // "PACCSESS"
-static const uint64_t SESSION_NONCE_MASK = 0xFFFFFFFFFFFFULL;
+static_assert(PAYMENT_QUEUE_SLOTS <= TX_RING, "Each queue slot needs a persisted credit receipt");
 static const size_t REDEEMED_BYTES = (MAX_ID + 1) / 8;
 
 // Pruning: an account with no time that nobody is using is deleted after this long.
@@ -196,7 +193,7 @@ public:
     }
 
     // One phone at a time: a second slot is refused until the first signs out.
-    Result signIn(uint32_t id, uint8_t slot, uint32_t nowS, uint64_t nonce = 0) {
+    Result signIn(uint32_t id, uint8_t slot, uint32_t nowS) {
         int i = indexOf(id);
         if (i < 0) return Result::NO_SUCH_ACCOUNT;
         Account& a = rows_[i];
@@ -205,23 +202,7 @@ public:
         signOutSlot(slot, nowS);
         a.signedInSlot = slot;
         a.lastActiveS = nowS;
-        if (slot <= SESSION_SLOTS) {
-            if (txRing_[TX_RING - 1] != SESSION_TABLE_TAG) {
-                memset(txRing_ + PAYMENT_QUEUE_SLOTS, 0, SESSION_SLOTS * sizeof(txRing_[0]));
-                txRing_[TX_RING - 1] = SESSION_TABLE_TAG;
-            }
-            txRing_[PAYMENT_QUEUE_SLOTS + slot - 1] = ((uint64_t)id << 48) | (nonce & SESSION_NONCE_MASK);
-        }
         return Result::OK;
-    }
-
-    // The unused tail of the existing transaction fields stores one sign-in nonce per phone slot. Validate the
-    // card number before using it, since snapshots from older firmware used the whole array for receipts.
-    uint64_t cardSession(const Account& a) const {
-        uint8_t slot = a.signedInSlot;
-        if (slot == 0 || slot > SESSION_SLOTS || txRing_[TX_RING - 1] != SESSION_TABLE_TAG) return 0;
-        uint64_t binding = txRing_[PAYMENT_QUEUE_SLOTS + slot - 1];
-        return (binding >> 48) == a.id ? binding & SESSION_NONCE_MASK : 0;
     }
 
     Result signOut(uint32_t id, uint32_t nowS) {

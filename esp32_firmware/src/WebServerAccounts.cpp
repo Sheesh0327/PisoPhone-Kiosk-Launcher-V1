@@ -25,8 +25,6 @@
 
 using accounts::Result;
 
-static_assert(MAX_SUPPORTED_SLOTS <= accounts::SESSION_SLOTS, "Every phone slot needs a sign-in nonce");
-
 static String coinSessionToken(uint64_t nonce) {
     char token[13];
     snprintf(token, sizeof(token), "%012llx", (unsigned long long)nonce);
@@ -171,17 +169,19 @@ void handleApiAccountScan() {
     uint32_t nowS = accountsNowS();
     bool first = false;
     Result r = t.redeemCard(card.serial, card.seconds, nowS, first, paymentQueueMayReferenceCard);
-    uint64_t nonce = (((uint64_t)esp_random() << 32) | esp_random()) & accounts::SESSION_NONCE_MASK;
+    uint64_t nonce = (((uint64_t)esp_random() << 32) | esp_random()) & ACCOUNT_SESSION_NONCE_MASK;
     if (nonce == 0) nonce = 1;
-    if (r == Result::OK) r = t.signIn(card.serial, (uint8_t)c.slotNum, nowS, nonce);
+    if (r == Result::OK) r = t.signIn(card.serial, (uint8_t)c.slotNum, nowS);
     if (r != Result::OK) {
         answer(httpCodeFor(r), false, errorName(r), nullptr);
         return;
     }
     lastReportMs[c.slotNum] = millis();
     accountsCommit(false);
-    if (!accountsFlush()) {
+    if (!accountsFlush() || !accountsSaveSession((uint8_t)c.slotNum, (uint16_t)card.serial, nonce)) {
         t.signOut(card.serial, nowS);
+        accountsCommit(false);
+        diagLog("[ACCT] could not save the sign-in for card %u\n", (unsigned)card.serial);
         answer(503, false, "STORAGE_UNAVAILABLE", nullptr);
         return;
     }
@@ -375,7 +375,7 @@ uint16_t accountCardForPayment(const String& deviceId) {
 String phonePaymentSessionSuffix(const String& deviceId) {
     uint16_t id = accountCardForPayment(deviceId);
     if (id == 0) return "-s" + coinSessionToken(0);
-    uint64_t nonce = accountsTable().cardSession(*accountsTable().find(id));
+    uint64_t nonce = accountsSession(*accountsTable().find(id));
     return nonce == 0 ? String("") : "-s" + coinSessionToken(nonce);
 }
 

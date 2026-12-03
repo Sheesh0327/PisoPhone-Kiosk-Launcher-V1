@@ -96,27 +96,33 @@ int main() {
     CHECK(std::string(t.find(42)->name) == "Pedro");         // refused names change nothing
     CHECK(t.setName(999, "Juan") == Result::NO_SUCH_ACCOUNT);
 
-    // A fresh login (even using the same card) gets a new nonce. The nonce and queue receipts survive together.
+    // Sign-in keeps receipts written anywhere in the published firmware's transaction ring.
     {
         AccountTable players;
-        CHECK(scan(players, 7, 1, T0) == Result::OK);
-        CHECK(players.cardSession(*players.find(7)) == 0);
-        CHECK(players.signIn(7, 1, T0, 0xabcdef) == Result::OK);
-        CHECK(players.cardSession(*players.find(7)) == 0xabcdef);
+        CHECK(players.redeemCard(7, BONUS, T0, first) == Result::OK);
+        auto oldImage = save(players);
+        constexpr size_t receiptOffset = 12 + PAYMENT_QUEUE_SLOTS * sizeof(uint64_t);
+        const uint8_t oldReceipt[] = {0x81, 0xd1, 0x1a, 0xd4, 0xca, 0xfe, 0x90, 0x42};
+        memcpy(oldImage.data() + receiptOffset, oldReceipt, sizeof(oldReceipt));
+        size_t crcOffset = oldImage.size() - sizeof(uint32_t);
+        uint32_t crc = crc32(oldImage.data(), crcOffset);
+        for (size_t i = 0; i < sizeof(crc); ++i)
+            oldImage[crcOffset + i] = (uint8_t)(crc >> (8 * i));
+        CHECK(players.deserialize(oldImage.data(), oldImage.size()));
+
+        CHECK(players.signIn(7, 1, T0) == Result::OK);
         CHECK(players.creditQueuedPayment(0, 7, 60, "credit", T0) == Result::OK);
         auto image = save(players);
+        CHECK(memcmp(image.data() + receiptOffset, oldReceipt, sizeof(oldReceipt)) == 0);
         CHECK(players.deserialize(image.data(), image.size()));
-        CHECK(players.cardSession(*players.find(7)) == 0xabcdef);
         CHECK(players.creditQueuedPayment(0, 7, 60, "credit", T0, true) == Result::DUPLICATE_TX);
         CHECK(players.creditQueuedPayment(1, 7, 20, "late", T0, true) == Result::ALREADY_SIGNED_IN);
         CHECK(players.find(7)->balanceSec == BONUS + 60);
         CHECK(players.signOut(7, T0) == Result::OK);
-        CHECK(players.cardSession(*players.find(7)) == 0);
         CHECK(players.creditQueuedPayment(1, 7, 20, "late", T0, true) == Result::OK);
-        CHECK(players.signIn(7, 1, T0, 0x123456) == Result::OK);
-        CHECK(players.cardSession(*players.find(7)) == 0x123456);
+        CHECK(players.signIn(7, 1, T0) == Result::OK);
         CHECK(scan(players, 8, 1, T0) == Result::OK);
-        CHECK(players.findBySlot(1)->id == 8 && players.cardSession(*players.find(7)) == 0);
+        CHECK(players.findBySlot(1)->id == 8 && players.find(7)->signedInSlot == 0);
     }
 
     // ---- credits are idempotent for the transaction in each queue slot ----
